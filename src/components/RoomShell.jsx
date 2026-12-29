@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   PlayCircle,
   Monitor,
@@ -17,7 +17,9 @@ import PlayHub from './PlayHub.jsx';
 import Sidebar from './Sidebar.jsx';
 import VoiceBar from './VoiceBar.jsx';
 import { useWebRTC } from '../hooks/useWebRTC.js';
-import { copyToClipboard } from '../utils/helpers.js';
+import { useCountdown } from '../hooks/useCountdown.js';
+import { useStudyLog } from '../hooks/useStudyLog.js';
+import { copyToClipboard, formatDuration } from '../utils/helpers.js';
 
 const MODES = [
   { id: 'watch', label: '動画', icon: PlayCircle },
@@ -33,10 +35,27 @@ export default function RoomShell({
   selfId,
   reactions,
   onLocalStroke,
+  onLocalNotes,
   onLeaveRoom,
   onToast,
 }) {
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  // On phones the sidebar covers the whole stage, so start with it closed
+  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth > 820);
+
+  // Kept here, not in StudyHub, so they go on whichever tab is open
+  const timer = room.study.timer;
+  const timeLeft = useCountdown(timer);
+  const studyLog = useStudyLog(timer);
+  const onBreak = timer.mode === 'short' || timer.mode === 'long';
+
+  useEffect(() => {
+    if (!timer.running) return undefined;
+    const original = document.title;
+    document.title = `${formatDuration(timeLeft)} ${onBreak ? '休憩' : '集中'} — ${room.name}`;
+    return () => {
+      document.title = original;
+    };
+  }, [onBreak, room.name, timeLeft, timer.running]);
 
   const webrtc = useWebRTC({
     socket,
@@ -100,6 +119,8 @@ export default function RoomShell({
                 id={`mode-tab-${m.id}`}
                 type="button"
                 className={`mode-tab ${active ? 'active' : ''}`}
+                aria-label={m.label}
+                aria-current={active ? 'page' : undefined}
                 onClick={() => handleModeSelect(m.id)}
               >
                 <Icon size={15} />
@@ -111,6 +132,12 @@ export default function RoomShell({
         </nav>
 
         <div className="topbar-right">
+          {timer.running && (
+            <span className={`timer-chip ${onBreak ? 'break' : ''}`} role="timer">
+              <Timer size={13} />
+              {formatDuration(timeLeft)}
+            </span>
+          )}
           <button
             type="button"
             className="btn-icon"
@@ -159,7 +186,13 @@ export default function RoomShell({
         )}
 
         {room.activeMode === 'study' && (
-          <StudyHub socket={socket} study={room.study} onToast={onToast} />
+          <StudyHub
+            socket={socket}
+            study={room.study}
+            timeLeft={timeLeft}
+            studyLog={studyLog}
+            onLocalNotes={onLocalNotes}
+          />
         )}
 
         {room.activeMode === 'play' && (

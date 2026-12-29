@@ -12,14 +12,10 @@ const DEFAULT_ROULETTE_ITEMS = [
   '次の動画を決める',
 ];
 
-const DEFAULT_VIDEO = {
-  type: 'direct',
-  videoId: '',
-  url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
-  title: 'Big Buck Bunny (サンプル動画 — YouTube URLを貼って変更できます)',
-  addedBy: 'Watchper',
-  addedAt: Date.now(),
-};
+// How long an empty room (notes, todos, board, chat) survives after the last member leaves
+const EMPTY_ROOM_TTL_MS = Number(process.env.EMPTY_ROOM_TTL_MS) || 6 * 60 * 60 * 1000;
+const MAX_EMPTY_ROOMS = 200;
+const emptyRooms = new Map(); // roomId -> { timer, onExpire }, oldest first
 
 export function normalizeRoomId(raw = '') {
   return String(raw)
@@ -32,12 +28,13 @@ export function normalizeRoomId(raw = '') {
 export function createDefaultRoom(roomId, roomName = '') {
   return {
     id: roomId,
-    name: roomName.trim() || `Room ${roomId.toUpperCase()}`,
+    name: String(roomName || '').trim().slice(0, 40) || `Room ${roomId.toUpperCase()}`,
     createdAt: Date.now(),
     hostId: null,
     activeMode: 'watch', // 'watch' | 'screen' | 'board' | 'study' | 'play'
     hostOnlyVideoControl: false,
     users: new Map(), // socketId -> user object
+    sessionKeys: new Map(), // socketId -> private client key (never sent to anyone)
     messages: [
       {
         id: `sys-${Date.now()}`,
@@ -47,7 +44,8 @@ export function createDefaultRoom(roomId, roomName = '') {
       },
     ],
     video: {
-      current: { ...DEFAULT_VIDEO },
+      current: null,
+      playId: 0, // changes whenever another video is put on
       playing: false,
       currentTime: 0,
       playbackRate: 1,
@@ -67,6 +65,9 @@ export function createDefaultRoom(roomId, roomName = '') {
         startedAt: null, // server timestamp when running started
         completedSessions: 0,
       },
+      focusLock: true, // no games or reactions while a focus session is running
+      notesTouched: false,
+      todosTouched: false,
       notes: '# 今日のメモ\n\n- 動画やアイデアを自由に書き込もう\n- リアルタイムで全員に同期されます',
       todos: [
         {
@@ -118,13 +119,30 @@ export function getRoom(roomId) {
   return rooms.get(normalizeRoomId(roomId)) || null;
 }
 
-export function deleteRoomIfEmpty(roomId) {
-  const room = rooms.get(roomId);
-  if (room && room.users.size === 0) {
-    rooms.delete(roomId);
-    return true;
+export function cancelRoomExpiry(room) {
+  clearTimeout(emptyRooms.get(room.id)?.timer);
+  emptyRooms.delete(room.id);
+}
+
+function expireRoom(roomId) {
+  const entry = emptyRooms.get(roomId);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  emptyRooms.delete(roomId);
+  rooms.delete(roomId);
+  entry.onExpire?.();
+}
+
+export function expireRoomWhenEmpty(room, onExpire) {
+  if (room.users.size > 0) return;
+  cancelRoomExpiry(room);
+  emptyRooms.set(room.id, {
+    timer: setTimeout(() => expireRoom(room.id), EMPTY_ROOM_TTL_MS),
+    onExpire,
+  });
+  if (emptyRooms.size > MAX_EMPTY_ROOMS) {
+    expireRoom(emptyRooms.keys().next().value);
   }
-  return false;
 }
 
 export function getRoomCount() {
@@ -137,6 +155,68 @@ export function getComputedRemainingSec(timer) {
   }
   const elapsed = (Date.now() - timer.startedAt) / 1000;
   return Math.max(0, Math.round(timer.remainingSec - elapsed));
+}
+
+const isStudyMode = (mode) => mode === 'focus' || mode === 'custom';
+
+export function isFocusLocked(room) {
+  const { timer, focusLock } = room.study;
+  return focusLock && timer.running && isStudyMode(timer.mode);
+}
+
+// Finish the current phase and line up the next one. Breaks start by themselves; focus waits
+// for someone to press start, so that an empty desk is never counted as study time.
+export function completeTimer(timer) {
+  const finished = timer.mode;
+  if (isStudyMode(finished)) timer.completedSessions += 1;
+
+  if (finished === 'focus') {
+    const long = timer.completedSessions % 4 === 0;
+    timer.mode = long ? 'long' : 'short';
+    timer.durationSec = (long ? 15 : 5) * 60;
+  } else if (finished !== 'custom') {
+    timer.mode = 'focus';
+    timer.durationSec = 25 * 60;
+  }
+  timer.remainingSec = timer.durationSec;
+  timer.running = finished === 'focus';
+  timer.startedAt = timer.running ? Date.now() : null;
+  return finished;
+}
+
+export function sanitizeVideoItem(item) {
+  if (!item || typeof item !== 'object') return null;
+  const title = String(item.title || '動画').slice(0, 120);
+  if (item.type === 'direct') {
+    const url = String(item.url || '');
+    if (!/^https?:\/\//i.test(url) || url.length > 2000) return null;
+    return { type: 'direct', videoId: '', url, title };
+  }
+  const videoId = String(item.videoId || '');
+  if (!/^[\w-]{11}$/.test(videoId)) return null;
+  return { type: 'youtube', videoId, url: `https://www.youtube.com/watch?v=${videoId}`, title };
+}
+
+export function sanitizePoints(points) {
+  if (!Array.isArray(points)) return [];
+  return points
+    .slice(0, 600)
+    .filter((p) => Number.isFinite(p?.x) && Number.isFinite(p?.y))
+    .map(({ x, y }) => ({ x, y }));
+}
+
+export function sanitizeTodos(todos) {
+  return todos
+    .slice(0, 200)
+    .map((t, i) => ({
+      id: `todo-${Date.now()}-r${i}`,
+      text: String(t?.text || '').trim().slice(0, 200),
+      done: Boolean(t?.done),
+      createdBy: String(t?.createdBy || 'ゲスト').slice(0, 24),
+      color: /^#[0-9a-fA-F]{6}$/.test(t?.color) ? t.color : '#ff8c42',
+      createdAt: Number(t?.createdAt) || Date.now(),
+    }))
+    .filter((t) => t.text);
 }
 
 export function getComputedVideoTime(video) {
@@ -159,6 +239,7 @@ export function serializeRoom(room) {
     messages: room.messages.slice(-120),
     video: {
       current: room.video.current,
+      playId: room.video.playId,
       playing: room.video.playing,
       currentTime: getComputedVideoTime(room.video),
       playbackRate: room.video.playbackRate,
@@ -175,8 +256,10 @@ export function serializeRoom(room) {
         remainingSec: getComputedRemainingSec(room.study.timer),
         serverNow: Date.now(),
       },
+      focusLock: room.study.focusLock,
       notes: room.study.notes,
       todos: room.study.todos,
+      restorable: !room.study.notesTouched || !room.study.todosTouched,
     },
     play: {
       poll: room.play.poll,

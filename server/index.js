@@ -7,13 +7,19 @@ import { Server } from 'socket.io';
 import {
   addSystemMessage,
   checkTTTWinner,
-  deleteRoomIfEmpty,
+  cancelRoomExpiry,
+  completeTimer,
+  expireRoomWhenEmpty,
   getComputedRemainingSec,
   getComputedVideoTime,
   getOrCreateRoom,
   getRoom,
   getRoomCount,
+  isFocusLocked,
   normalizeRoomId,
+  sanitizePoints,
+  sanitizeTodos,
+  sanitizeVideoItem,
   serializeRoom,
 } from './roomManager.js';
 
@@ -72,6 +78,45 @@ const io = new Server(server, {
 // Keep track of reaction timers so we can cancel if room closes or restarts
 const reactionTimers = new Map();
 
+// The server owns the study timer, so it finishes on time whichever tab the members are looking at
+const studyTimers = new Map();
+
+function serializeTimer(room) {
+  return {
+    ...room.study.timer,
+    remainingSec: getComputedRemainingSec(room.study.timer),
+    serverNow: Date.now(),
+  };
+}
+
+function scheduleStudyTimer(room) {
+  clearTimeout(studyTimers.get(room.id));
+  studyTimers.delete(room.id);
+  const t = room.study.timer;
+  if (!t.running) return;
+  const msLeft = Math.max(0, t.remainingSec * 1000 - (Date.now() - t.startedAt));
+  studyTimers.set(
+    room.id,
+    setTimeout(() => {
+      const finished = completeTimer(t);
+      scheduleStudyTimer(room);
+      io.to(room.id).emit('study:timer-complete', {
+        mode: finished,
+        nextMode: t.mode,
+        nextRunning: t.running,
+      });
+      io.to(room.id).emit('study:timer-update', serializeTimer(room));
+    }, msLeft)
+  );
+}
+
+function clearRoomTimers(roomId) {
+  for (const timers of [reactionTimers, studyTimers]) {
+    clearTimeout(timers.get(roomId));
+    timers.delete(roomId);
+  }
+}
+
 function broadcastUsers(room) {
   io.to(room.id).emit('users:update', {
     users: Array.from(room.users.values()),
@@ -80,12 +125,27 @@ function broadcastUsers(room) {
   });
 }
 
+const ROOM_MODES = ['watch', 'screen', 'board', 'study', 'play'];
+
 function canControlVideo(room, socketId) {
   return !room.hostOnlyVideoControl || room.hostId === socketId;
 }
 
 io.on('connection', (socket) => {
   let currentRoomId = null;
+
+  // One malformed payload must never take the whole server (and every room) down
+  const on = (event, handler) => {
+    socket.on(event, (payload, ack) => {
+      const callback = [ack, payload].find((arg) => typeof arg === 'function');
+      try {
+        handler(payload && typeof payload === 'object' ? payload : {}, callback);
+      } catch (err) {
+        console.error(`Failed to handle "${event}":`, err);
+      }
+    });
+  };
+  const notice = (message) => socket.emit('room:notice', { message });
 
   const leaveCurrentRoom = () => {
     if (!currentRoomId) return;
@@ -99,6 +159,7 @@ io.on('connection', (socket) => {
     if (!user) return;
 
     room.users.delete(socket.id);
+    room.sessionKeys.delete(socket.id);
 
     // Clear screen share if sharer left
     if (room.screenSharerId === socket.id) {
@@ -127,29 +188,30 @@ io.on('connection', (socket) => {
     io.to(oldRoomId).emit('webrtc:peer-left', { socketId: socket.id });
     broadcastUsers(room);
 
-    const deleted = deleteRoomIfEmpty(oldRoomId);
-    if (deleted && reactionTimers.has(oldRoomId)) {
-      clearTimeout(reactionTimers.get(oldRoomId));
-      reactionTimers.delete(oldRoomId);
-    }
+    // Keep the room for a while so that a reload or a break does not wipe notes and todos
+    expireRoomWhenEmpty(room, () => clearRoomTimers(oldRoomId));
   };
 
-  socket.on('room:join', ({ roomId, roomName, name, color } = {}, callback) => {
+  const joinRoom = (
+    { roomId, roomName, name, color, sessionKey, mode } = {},
+    { rejoin = false } = {}
+  ) => {
     const cleanId = normalizeRoomId(roomId);
-    if (!cleanId) {
-      if (typeof callback === 'function') callback({ ok: false, error: 'ルームIDが正しくありません' });
-      return;
-    }
+    if (!cleanId) return null;
 
     if (currentRoomId && currentRoomId !== cleanId) {
       leaveCurrentRoom();
     }
 
+    const isNew = !getRoom(cleanId);
     const room = getOrCreateRoom(cleanId, roomName);
+    cancelRoomExpiry(room);
+    // After a server restart, bring people back to the tab they were on
+    if (rejoin && isNew && ROOM_MODES.includes(mode)) room.activeMode = mode;
     const displayName = String(name || 'ゲスト').trim().slice(0, 24) || 'ゲスト';
     const userColor = typeof color === 'string' && /^#[0-9a-fA-F]{6}$/.test(color) ? color : '#ff8c42';
 
-    const user = {
+    room.users.set(socket.id, {
       id: socket.id,
       name: displayName,
       color: userColor,
@@ -159,46 +221,67 @@ io.on('connection', (socket) => {
       speaking: false,
       voiceJoined: false,
       screenSharing: false,
-    };
+    });
+    currentRoomId = cleanId;
+    socket.join(cleanId);
 
-    room.users.set(socket.id, user);
+    // After a dropped connection the old socket can linger until its ping timeout: replace it.
+    // The key is private to the client, so nobody can use this to kick somebody else.
+    if (typeof sessionKey === 'string' && sessionKey.length >= 16 && sessionKey.length <= 64) {
+      for (const [oldId, key] of room.sessionKeys) {
+        if (key !== sessionKey || oldId === socket.id) continue;
+        if (room.hostId === oldId) room.hostId = socket.id;
+        io.sockets.sockets.get(oldId)?.disconnect(true);
+      }
+      room.sessionKeys.set(socket.id, sessionKey);
+    }
     if (!room.hostId || !room.users.has(room.hostId)) {
       room.hostId = socket.id;
     }
 
-    currentRoomId = cleanId;
-    socket.join(cleanId);
-
-    const joinMsg = addSystemMessage(room, `${displayName} さんが参加しました`);
+    const joinMsg = addSystemMessage(
+      room,
+      rejoin ? `${displayName} さんが再接続しました` : `${displayName} さんが参加しました`
+    );
     socket.to(cleanId).emit('chat:message', joinMsg);
-    socket.to(cleanId).emit('webrtc:peer-joined', { socketId: socket.id, user });
     broadcastUsers(room);
+    return room;
+  };
 
-    if (typeof callback === 'function') {
-      callback({
-        ok: true,
-        selfId: socket.id,
-        room: serializeRoom(room),
-      });
-    }
+  on('room:join', (info, callback) => {
+    const room = joinRoom(info);
+    callback?.(
+      room
+        ? { ok: true, selfId: socket.id, room: serializeRoom(room) }
+        : { ok: false, error: 'ルームIDが正しくありません' }
+    );
   });
 
-  socket.on('room:leave', () => {
+  // Full snapshot, requested by clients right after they reconnect
+  on('room:sync', (_payload, callback) => {
+    const room = getRoom(currentRoomId);
+    callback?.(room ? { ok: true, selfId: socket.id, room: serializeRoom(room) } : { ok: false });
+  });
+
+  on('room:leave', () => {
     leaveCurrentRoom();
   });
 
-  socket.on('room:set-mode', ({ mode, broadcast = true } = {}) => {
+  on('room:set-mode', ({ mode, broadcast = true } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room) return;
-    const allowed = ['watch', 'screen', 'board', 'study', 'play'];
-    if (!allowed.includes(mode)) return;
+    if (!ROOM_MODES.includes(mode)) return;
+    if (mode === 'play' && isFocusLocked(room)) {
+      notice('集中ロック中。あそびは休憩まで開けません');
+      return;
+    }
     room.activeMode = mode;
     if (broadcast) {
       io.to(room.id).emit('room:mode-changed', { mode, by: room.users.get(socket.id)?.name || '誰か' });
     }
   });
 
-  socket.on('room:set-name', ({ name } = {}) => {
+  on('room:set-name', ({ name } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room || room.hostId !== socket.id) return;
     const trimmed = String(name || '').trim().slice(0, 40);
@@ -208,7 +291,7 @@ io.on('connection', (socket) => {
   });
 
   // --- User Voice/Status ---
-  socket.on('user:status', (patch = {}) => {
+  on('user:status', (patch = {}) => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     const user = room.users.get(socket.id);
@@ -222,8 +305,8 @@ io.on('connection', (socket) => {
   });
 
   // --- WebRTC Signaling ---
-  socket.on('webrtc:signal', ({ to, signal, channel = 'audio' } = {}) => {
-    if (!to || !signal || !currentRoomId) return;
+  on('webrtc:signal', ({ to, signal, channel = 'audio' } = {}) => {
+    if (!signal || !getRoom(currentRoomId)?.users.has(to)) return;
     io.to(to).emit('webrtc:signal', {
       from: socket.id,
       signal,
@@ -231,7 +314,7 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('screen:start', () => {
+  on('screen:start', () => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     const user = room.users.get(socket.id);
@@ -246,7 +329,7 @@ io.on('connection', (socket) => {
     broadcastUsers(room);
   });
 
-  socket.on('screen:stop', () => {
+  on('screen:stop', () => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     const user = room.users.get(socket.id);
@@ -259,7 +342,7 @@ io.on('connection', (socket) => {
   });
 
   // --- Chat & Floating Reactions ---
-  socket.on('chat:send', ({ text } = {}) => {
+  on('chat:send', ({ text } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     const user = room.users.get(socket.id);
@@ -282,13 +365,17 @@ io.on('connection', (socket) => {
     io.to(room.id).emit('chat:message', msg);
   });
 
-  socket.on('reaction:send', ({ emoji } = {}) => {
+  on('reaction:send', ({ emoji } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     const user = room.users.get(socket.id);
     if (!user) return;
     const cleanEmoji = String(emoji || '').slice(0, 8);
     if (!cleanEmoji) return;
+    if (isFocusLocked(room)) {
+      notice('集中ロック中。リアクションは休憩まで送れません');
+      return;
+    }
     io.to(room.id).emit('reaction:burst', {
       id: `rx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       emoji: cleanEmoji,
@@ -298,15 +385,14 @@ io.on('connection', (socket) => {
   });
 
   // --- Watch Party ---
-  socket.on('video:set', ({ item, autoPlay = true } = {}) => {
+  on('video:set', ({ item, autoPlay = true } = {}) => {
     const room = getRoom(currentRoomId);
-    if (!room || !item || !canControlVideo(room, socket.id)) return;
+    const video = sanitizeVideoItem(item);
+    if (!room || !video || !canControlVideo(room, socket.id)) return;
     const user = room.users.get(socket.id);
+    room.video.playId += 1;
     room.video.current = {
-      type: item.type === 'direct' ? 'direct' : 'youtube',
-      videoId: item.videoId || '',
-      url: String(item.url || '').slice(0, 500),
-      title: String(item.title || '動画').slice(0, 120),
+      ...video,
       addedBy: user?.name || 'ゲスト',
       addedAt: Date.now(),
     };
@@ -324,7 +410,7 @@ io.on('connection', (socket) => {
     io.to(room.id).emit('chat:message', sysMsg);
   });
 
-  socket.on('video:control', ({ action, currentTime, playbackRate } = {}) => {
+  on('video:control', ({ action, currentTime, playbackRate } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room || !canControlVideo(room, socket.id)) return;
     const user = room.users.get(socket.id);
@@ -352,16 +438,18 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('video:queue-add', ({ item } = {}) => {
+  on('video:queue-add', ({ item } = {}) => {
     const room = getRoom(currentRoomId);
-    if (!room || !item) return;
+    const video = sanitizeVideoItem(item);
+    if (!room || !video) return;
+    if (room.video.queue.length >= 100) {
+      notice('キューは100件までです');
+      return;
+    }
     const user = room.users.get(socket.id);
     const entry = {
       id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      type: item.type === 'direct' ? 'direct' : 'youtube',
-      videoId: item.videoId || '',
-      url: String(item.url || '').slice(0, 500),
-      title: String(item.title || '動画').slice(0, 120),
+      ...video,
       addedBy: user?.name || 'ゲスト',
       addedAt: Date.now(),
     };
@@ -369,18 +457,21 @@ io.on('connection', (socket) => {
     io.to(room.id).emit('video:queue-update', room.video.queue);
   });
 
-  socket.on('video:queue-remove', ({ id } = {}) => {
+  on('video:queue-remove', ({ id } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     room.video.queue = room.video.queue.filter((q) => q.id !== id);
     io.to(room.id).emit('video:queue-update', room.video.queue);
   });
 
-  socket.on('video:queue-play-next', () => {
+  on('video:queue-play-next', ({ playId } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room || !canControlVideo(room, socket.id)) return;
+    // Every client reports the end of the same video: only the first report may advance the queue
+    if (playId !== room.video.playId) return;
     if (room.video.queue.length === 0) return;
     const next = room.video.queue.shift();
+    room.video.playId += 1;
     room.video.current = next;
     room.video.playing = true;
     room.video.currentTime = 0;
@@ -393,14 +484,14 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('video:host-only', ({ enabled } = {}) => {
+  on('video:host-only', ({ enabled } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room || room.hostId !== socket.id) return;
     room.hostOnlyVideoControl = Boolean(enabled);
     io.to(room.id).emit('video:host-only-changed', { enabled: room.hostOnlyVideoControl });
   });
 
-  socket.on('video:request-sync', () => {
+  on('video:request-sync', () => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     socket.emit('video:state', {
@@ -412,17 +503,18 @@ io.on('connection', (socket) => {
   });
 
   // --- Collaborative Whiteboard ---
-  socket.on('board:stroke', (stroke = {}) => {
+  on('board:stroke', (stroke = {}) => {
     const room = getRoom(currentRoomId);
     if (!room || !stroke) return;
     const cleanStroke = {
-      id: stroke.id || `s-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: String(stroke.id || `s-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`).slice(0, 40),
       userId: socket.id,
-      tool: stroke.tool || 'pen',
-      color: stroke.color || '#ffffff',
+      tool: ['pen', 'highlighter', 'eraser'].includes(stroke.tool) ? stroke.tool : 'pen',
+      color: /^#[0-9a-fA-F]{6}$/.test(stroke.color) ? stroke.color : '#ffffff',
       size: Math.min(48, Math.max(1, Number(stroke.size) || 4)),
-      points: Array.isArray(stroke.points) ? stroke.points.slice(0, 600) : [],
+      points: sanitizePoints(stroke.points),
     };
+    if (cleanStroke.points.length === 0) return;
     room.whiteboard.strokes.push(cleanStroke);
     if (room.whiteboard.strokes.length > 600) {
       room.whiteboard.strokes = room.whiteboard.strokes.slice(-500);
@@ -430,7 +522,7 @@ io.on('connection', (socket) => {
     socket.to(room.id).emit('board:stroke', cleanStroke);
   });
 
-  socket.on('board:undo', () => {
+  on('board:undo', () => {
     const room = getRoom(currentRoomId);
     if (!room || room.whiteboard.strokes.length === 0) return;
     // Remove last stroke by this user, or last stroke overall if none
@@ -446,18 +538,19 @@ io.on('connection', (socket) => {
     io.to(room.id).emit('board:replace', room.whiteboard.strokes);
   });
 
-  socket.on('board:clear', () => {
+  on('board:clear', () => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     room.whiteboard.strokes = [];
     io.to(room.id).emit('board:clear');
   });
 
-  socket.on('board:cursor', ({ x, y } = {}) => {
+  on('board:cursor', ({ x, y } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     const user = room.users.get(socket.id);
     if (!user) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
     socket.to(room.id).emit('board:cursor', {
       userId: socket.id,
       name: user.name,
@@ -468,16 +561,21 @@ io.on('connection', (socket) => {
   });
 
   // --- Study Hub (Pomodoro Timer, Shared Notes, ToDo) ---
-  socket.on('study:timer-action', ({ action, mode, durationSec } = {}) => {
+  on('study:timer-action', ({ action, mode, durationSec } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     const t = room.study.timer;
 
     if (action === 'start') {
+      if (t.running) return;
       const rem = getComputedRemainingSec(t);
       t.remainingSec = rem > 0 ? rem : t.durationSec;
       t.running = true;
       t.startedAt = Date.now();
+      if (isFocusLocked(room) && room.activeMode === 'play') {
+        room.activeMode = 'study';
+        io.to(room.id).emit('room:mode-changed', { mode: 'study', by: '集中ロック' });
+      }
     } else if (action === 'pause') {
       t.remainingSec = getComputedRemainingSec(t);
       t.running = false;
@@ -488,49 +586,74 @@ io.on('connection', (socket) => {
       t.remainingSec = t.durationSec;
     } else if (action === 'preset') {
       const presetMap = { focus: 25 * 60, short: 5 * 60, long: 15 * 60 };
+      if (mode !== 'custom' && !Object.hasOwn(presetMap, mode)) return;
       const sec =
         mode === 'custom'
-          ? Math.min(180 * 60, Math.max(60, Number(durationSec) || 25 * 60))
-          : presetMap[mode] || 25 * 60;
-      t.mode = mode || 'focus';
+          ? Math.round(Math.min(180 * 60, Math.max(60, Number(durationSec) || 25 * 60)))
+          : presetMap[mode];
+      t.mode = mode;
       t.durationSec = sec;
       t.remainingSec = sec;
       t.running = false;
       t.startedAt = null;
-    } else if (action === 'complete') {
-      if (t.running && getComputedRemainingSec(t) === 0) {
-        t.running = false;
-        t.startedAt = null;
-        t.remainingSec = 0;
-        if (t.mode === 'focus' || t.mode === 'custom') {
-          t.completedSessions += 1;
-        }
-      }
+    } else {
+      return;
     }
 
-    io.to(room.id).emit('study:timer-update', {
-      ...t,
-      remainingSec: getComputedRemainingSec(t),
-      serverNow: Date.now(),
-    });
+    scheduleStudyTimer(room);
+    io.to(room.id).emit('study:timer-update', serializeTimer(room));
   });
 
-  socket.on('study:notes-update', ({ notes } = {}) => {
+  on('study:focus-lock', ({ enabled } = {}) => {
+    const room = getRoom(currentRoomId);
+    if (!room) return;
+    if (isFocusLocked(room)) {
+      notice('集中中は解除できません。タイマーを止めてから変更してください');
+      return;
+    }
+    room.study.focusLock = Boolean(enabled);
+    io.to(room.id).emit('study:focus-lock-changed', { enabled: room.study.focusLock });
+  });
+
+  // Bring back notes/todos a member still has on their device after the server lost the room.
+  // Anything already edited in this room wins over the restored copy.
+  on('study:restore', ({ notes, todos } = {}) => {
+    const room = getRoom(currentRoomId);
+    if (!room) return;
+    if (!room.study.notesTouched && typeof notes === 'string') {
+      room.study.notes = notes.slice(0, 20000);
+      room.study.notesTouched = true;
+      io.to(room.id).emit('study:notes-update', { notes: room.study.notes, by: '' });
+    }
+    if (!room.study.todosTouched && Array.isArray(todos)) {
+      room.study.todos = sanitizeTodos(todos);
+      room.study.todosTouched = true;
+      io.to(room.id).emit('study:todos-update', room.study.todos);
+    }
+  });
+
+  on('study:notes-update', ({ notes } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     room.study.notes = String(notes ?? '').slice(0, 20000);
+    room.study.notesTouched = true;
     socket.to(room.id).emit('study:notes-update', {
       notes: room.study.notes,
       by: room.users.get(socket.id)?.name || '',
     });
   });
 
-  socket.on('study:todo-add', ({ text } = {}) => {
+  on('study:todo-add', ({ text } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     const clean = String(text || '').trim().slice(0, 200);
     if (!clean) return;
+    if (room.study.todos.length >= 200) {
+      notice('ToDoは200件までです。終わったものを消してください');
+      return;
+    }
     const user = room.users.get(socket.id);
+    room.study.todosTouched = true;
     room.study.todos.unshift({
       id: `todo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       text: clean,
@@ -542,25 +665,27 @@ io.on('connection', (socket) => {
     io.to(room.id).emit('study:todos-update', room.study.todos);
   });
 
-  socket.on('study:todo-toggle', ({ id } = {}) => {
+  on('study:todo-toggle', ({ id } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     const item = room.study.todos.find((t) => t.id === id);
     if (item) {
       item.done = !item.done;
+      room.study.todosTouched = true;
       io.to(room.id).emit('study:todos-update', room.study.todos);
     }
   });
 
-  socket.on('study:todo-delete', ({ id } = {}) => {
+  on('study:todo-delete', ({ id } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     room.study.todos = room.study.todos.filter((t) => t.id !== id);
+    room.study.todosTouched = true;
     io.to(room.id).emit('study:todos-update', room.study.todos);
   });
 
   // --- Play Hub (Poll, Roulette, Tic-Tac-Toe, Reaction Duel) ---
-  socket.on('play:poll-create', ({ question, options } = {}) => {
+  on('play:poll-create', ({ question, options } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     const q = String(question || '').trim().slice(0, 140);
@@ -583,7 +708,7 @@ io.on('connection', (socket) => {
     io.to(room.id).emit('play:poll-update', room.play.poll);
   });
 
-  socket.on('play:poll-vote', ({ optionId } = {}) => {
+  on('play:poll-vote', ({ optionId } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room || !room.play.poll || room.play.poll.closed) return;
     for (const opt of room.play.poll.options) {
@@ -595,21 +720,21 @@ io.on('connection', (socket) => {
     io.to(room.id).emit('play:poll-update', room.play.poll);
   });
 
-  socket.on('play:poll-toggle-close', () => {
+  on('play:poll-toggle-close', () => {
     const room = getRoom(currentRoomId);
     if (!room || !room.play.poll) return;
     room.play.poll.closed = !room.play.poll.closed;
     io.to(room.id).emit('play:poll-update', room.play.poll);
   });
 
-  socket.on('play:poll-clear', () => {
+  on('play:poll-clear', () => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     room.play.poll = null;
     io.to(room.id).emit('play:poll-update', null);
   });
 
-  socket.on('play:roulette-set-items', ({ items } = {}) => {
+  on('play:roulette-set-items', ({ items } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room || !Array.isArray(items)) return;
     const cleaned = items
@@ -621,7 +746,7 @@ io.on('connection', (socket) => {
     io.to(room.id).emit('play:roulette-update', room.play.roulette);
   });
 
-  socket.on('play:roulette-spin', () => {
+  on('play:roulette-spin', () => {
     const room = getRoom(currentRoomId);
     if (!room || room.play.roulette.items.length === 0 || room.play.roulette.spinning) return;
     const items = room.play.roulette.items;
@@ -652,7 +777,7 @@ io.on('connection', (socket) => {
   });
 
   // Tic-Tac-Toe
-  socket.on('play:ttt-join', ({ side } = {}) => {
+  on('play:ttt-join', ({ side } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     if (side !== 'X' && side !== 'O') return;
@@ -668,7 +793,7 @@ io.on('connection', (socket) => {
     io.to(room.id).emit('play:ttt-update', ttt);
   });
 
-  socket.on('play:ttt-move', ({ index } = {}) => {
+  on('play:ttt-move', ({ index } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     const ttt = room.play.ttt;
@@ -686,7 +811,7 @@ io.on('connection', (socket) => {
     io.to(room.id).emit('play:ttt-update', ttt);
   });
 
-  socket.on('play:ttt-reset', () => {
+  on('play:ttt-reset', () => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     room.play.ttt.board = Array(9).fill(null);
@@ -697,7 +822,7 @@ io.on('connection', (socket) => {
   });
 
   // Reaction Duel
-  socket.on('play:reaction-start', () => {
+  on('play:reaction-start', () => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     if (reactionTimers.has(room.id)) {
@@ -722,7 +847,7 @@ io.on('connection', (socket) => {
     reactionTimers.set(room.id, timer);
   });
 
-  socket.on('play:reaction-click', () => {
+  on('play:reaction-click', () => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     const rx = room.play.reaction;
@@ -758,6 +883,16 @@ io.on('connection', (socket) => {
   socket.on('disconnect', () => {
     leaveCurrentRoom();
   });
+
+  // Rejoin before any event the client buffered while offline is processed
+  const { rejoin } = socket.handshake.auth || {};
+  if (rejoin && typeof rejoin === 'object') {
+    try {
+      joinRoom(rejoin, { rejoin: true });
+    } catch (err) {
+      console.error('Failed to rejoin:', err);
+    }
+  }
 });
 
 const PORT = Number(process.env.PORT) || 3000;

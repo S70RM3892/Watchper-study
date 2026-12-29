@@ -11,7 +11,7 @@ import {
   Unlock,
   Sparkles,
 } from 'lucide-react';
-import { parseVideoUrl } from '../utils/helpers.js';
+import { getVideoTime, parseVideoUrl } from '../utils/helpers.js';
 
 const PRESET_VIDEOS = [
   {
@@ -26,19 +26,10 @@ const PRESET_VIDEOS = [
     url: 'https://www.youtube.com/watch?v=4xDzrJKXOOY',
     title: 'Synthwave Radio — Chill Beats',
   },
-  {
-    type: 'youtube',
-    videoId: '5qap5aO4i9A',
-    url: 'https://www.youtube.com/watch?v=5qap5aO4i9A',
-    title: 'Chillhop Essentials',
-  },
-  {
-    type: 'direct',
-    videoId: '',
-    url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
-    title: 'Big Buck Bunny (サンプルMP4)',
-  },
 ];
+
+// Ignore differences this small: they come from buffering, not from somebody seeking
+const SYNC_TOLERANCE_SEC = 2.2;
 
 let ytApiPromise = null;
 function loadYouTubeAPI() {
@@ -52,6 +43,10 @@ function loadYouTubeAPI() {
       const first = document.getElementsByTagName('script')[0];
       first.parentNode.insertBefore(tag, first);
       window.onYouTubeIframeAPIReady = () => resolve(window.YT);
+      tag.onerror = () => {
+        ytApiPromise = null; // allow another try with the next video
+        tag.remove();
+      };
     });
   }
   return ytApiPromise;
@@ -68,23 +63,45 @@ export default function WatchParty({
   const [urlInput, setUrlInput] = useState('');
   const [titleInput, setTitleInput] = useState('');
   const ytPlayerRef = useRef(null);
-  const ytContainerRef = useRef(null);
+  const ytHostRef = useRef(null);
   const directVideoRef = useRef(null);
   const ignoreEventsRef = useRef(false);
   const loadedVideoKeyRef = useRef('');
 
+  // YouTube keeps the callbacks it was created with, so they have to read the latest state here
+  const stateRef = useRef(videoState);
+  stateRef.current = videoState;
+  const syncedRef = useRef(false);
+
   const canControl = !hostOnlyVideoControl || isHost;
   const current = videoState?.current;
   const queue = videoState?.queue || [];
+
+  const canControlRef = useRef(canControl);
+  canControlRef.current = canControl;
+
+  // Report what the user did in the player itself, unless the room is already in that state
+  const reportPlayerAction = (action, time) => {
+    const state = stateRef.current;
+    if (ignoreEventsRef.current || !canControlRef.current) return;
+    const inSync = Math.abs(time - getVideoTime(state)) < SYNC_TOLERANCE_SEC;
+    if (action === 'pause' ? !state.playing : inSync && (action === 'seek' || state.playing)) return;
+    socket.emit('video:control', { action, currentTime: time });
+  };
+
+  const reportEnded = () => {
+    const { queue: waiting, playId } = stateRef.current;
+    if (waiting.length > 0) socket.emit('video:queue-play-next', { playId });
+  };
 
   const applySyncToYouTube = (state) => {
     const player = ytPlayerRef.current;
     if (!player || typeof player.getCurrentTime !== 'function') return;
     ignoreEventsRef.current = true;
     try {
-      const targetTime = state.currentTime || 0;
+      const targetTime = getVideoTime(state);
       const curTime = player.getCurrentTime() || 0;
-      if (Math.abs(curTime - targetTime) > 2.2) {
+      if (Math.abs(curTime - targetTime) > SYNC_TOLERANCE_SEC) {
         player.seekTo(targetTime, true);
       }
       if (state.playbackRate && player.setPlaybackRate) {
@@ -122,16 +139,16 @@ export default function WatchParty({
     const key = `yt:${current.videoId}`;
 
     loadYouTubeAPI().then((YT) => {
-      if (cancelled || !ytContainerRef.current) return;
+      if (cancelled || !ytHostRef.current) return;
 
       if (ytPlayerRef.current && loadedVideoKeyRef.current !== key) {
         loadedVideoKeyRef.current = key;
         ignoreEventsRef.current = true;
         ytPlayerRef.current.loadVideoById({
           videoId: current.videoId,
-          startSeconds: videoState.currentTime || 0,
+          startSeconds: getVideoTime(stateRef.current),
         });
-        if (!videoState.playing) {
+        if (!stateRef.current.playing) {
           setTimeout(() => ytPlayerRef.current?.pauseVideo?.(), 400);
         }
         setTimeout(() => {
@@ -142,34 +159,31 @@ export default function WatchParty({
 
       if (!ytPlayerRef.current) {
         loadedVideoKeyRef.current = key;
-        ytPlayerRef.current = new YT.Player(ytContainerRef.current, {
+        // YouTube replaces this element with its iframe, so it must not be one React manages
+        const mount = document.createElement('div');
+        ytHostRef.current.replaceChildren(mount);
+        ytPlayerRef.current = new YT.Player(mount, {
+          width: '100%',
+          height: '100%',
           videoId: current.videoId,
           playerVars: {
-            autoplay: videoState.playing ? 1 : 0,
+            autoplay: stateRef.current.playing ? 1 : 0,
             controls: 1,
             rel: 0,
             modestbranding: 1,
             playsinline: 1,
           },
           events: {
-            onReady: (ev) => {
-              if (videoState.currentTime > 1) {
-                ev.target.seekTo(videoState.currentTime, true);
-              }
-              if (videoState.playing) {
-                ev.target.playVideo();
+            onReady: () => {
+              if (stateRef.current.current?.type === 'youtube') {
+                applySyncToYouTube(stateRef.current);
               }
             },
             onStateChange: (ev) => {
-              if (ignoreEventsRef.current || !canControl) return;
               const t = ev.target.getCurrentTime?.() || 0;
-              if (ev.data === YT.PlayerState.PLAYING) {
-                socket.emit('video:control', { action: 'play', currentTime: t });
-              } else if (ev.data === YT.PlayerState.PAUSED) {
-                socket.emit('video:control', { action: 'pause', currentTime: t });
-              } else if (ev.data === YT.PlayerState.ENDED && queue.length > 0) {
-                socket.emit('video:queue-play-next');
-              }
+              if (ev.data === YT.PlayerState.PLAYING) reportPlayerAction('play', t);
+              else if (ev.data === YT.PlayerState.PAUSED) reportPlayerAction('pause', t);
+              else if (ev.data === YT.PlayerState.ENDED) reportEnded();
             },
           },
         });
@@ -182,22 +196,20 @@ export default function WatchParty({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.type, current?.videoId]);
 
-  // Sync remote videoState updates
-  useEffect(() => {
-    if (!videoState || videoState.byId === selfId) return;
-    if (videoState.current?.type === 'youtube') {
-      applySyncToYouTube(videoState);
-    } else if (videoState.current?.type === 'direct' && directVideoRef.current) {
+  const applySync = (state) => {
+    if (state.current?.type === 'youtube') {
+      applySyncToYouTube(state);
+    } else if (state.current?.type === 'direct' && directVideoRef.current) {
       const el = directVideoRef.current;
       ignoreEventsRef.current = true;
-      const target = videoState.currentTime || 0;
-      if (Math.abs(el.currentTime - target) > 2) {
+      const target = getVideoTime(state);
+      if (Math.abs(el.currentTime - target) > SYNC_TOLERANCE_SEC) {
         el.currentTime = target;
       }
-      if (videoState.playbackRate) {
-        el.playbackRate = videoState.playbackRate;
+      if (state.playbackRate) {
+        el.playbackRate = state.playbackRate;
       }
-      if (videoState.playing) {
+      if (state.playing) {
         el.play().catch(() => {});
       } else {
         el.pause();
@@ -206,7 +218,30 @@ export default function WatchParty({
         ignoreEventsRef.current = false;
       }, 300);
     }
+  };
+
+  // Sync remote videoState updates. Our own player already did what we reported ourselves,
+  // except right after (re)opening this tab, when it starts from scratch.
+  useEffect(() => {
+    if (!videoState || (videoState.byId === selfId && syncedRef.current)) return;
+    syncedRef.current = true;
+    applySync(videoState);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selfId, videoState]);
+
+  useEffect(
+    () => () => {
+      try {
+        ytPlayerRef.current?.destroy();
+      } catch {
+        // ignore
+      }
+      ytPlayerRef.current = null;
+      loadedVideoKeyRef.current = '';
+      syncedRef.current = false;
+    },
+    []
+  );
 
   const handleLoadUrl = (e, addToQueue = false) => {
     e?.preventDefault();
@@ -234,11 +269,7 @@ export default function WatchParty({
   };
 
   const handleDirectControl = (action) => {
-    if (ignoreEventsRef.current || !canControl || !directVideoRef.current) return;
-    socket.emit('video:control', {
-      action,
-      currentTime: directVideoRef.current.currentTime || 0,
-    });
+    if (directVideoRef.current) reportPlayerAction(action, directVideoRef.current.currentTime || 0);
   };
 
   const getCurrentPlaybackTime = () => {
@@ -252,12 +283,11 @@ export default function WatchParty({
   };
 
   const emitPlayToggle = () => {
-    if (!canControl) return;
+    if (!canControl || !current) return;
     const t = getCurrentPlaybackTime();
-    socket.emit('video:control', {
-      action: videoState.playing ? 'pause' : 'play',
-      currentTime: t,
-    });
+    const playing = !videoState.playing;
+    applySync({ ...videoState, playing, currentTime: t, receivedAt: Date.now() });
+    socket.emit('video:control', { action: playing ? 'play' : 'pause', currentTime: t });
   };
 
   return (
@@ -298,7 +328,7 @@ export default function WatchParty({
 
       <div className="watch-player-shell">
         {current?.type === 'youtube' ? (
-          <div id="yt-player-container" ref={ytContainerRef} />
+          <div id="yt-player-container" ref={ytHostRef} />
         ) : current?.type === 'direct' ? (
           <video
             ref={directVideoRef}
@@ -308,25 +338,28 @@ export default function WatchParty({
             onPlay={() => handleDirectControl('play')}
             onPause={() => handleDirectControl('pause')}
             onSeeked={() => handleDirectControl('seek')}
-            onEnded={() => queue.length > 0 && socket.emit('video:queue-play-next')}
+            onEnded={reportEnded}
           />
-        ) : null}
+        ) : (
+          <div className="watch-empty">YouTubeのURLを上に貼り付けると、全員で同時に再生できます</div>
+        )}
       </div>
 
       <div className="watch-meta-bar">
         <div className="watch-title-info">
           <h2>{current?.title || '動画が選択されていません'}</h2>
-          <span>
-            {current?.addedBy ? `セット: ${current.addedBy}` : ''} ·{' '}
-            {videoState?.playing ? '再生中' : '一時停止中'}
-          </span>
+          {current && (
+            <span>
+              セット: {current.addedBy} · {videoState.playing ? '再生中' : '一時停止中'}
+            </span>
+          )}
         </div>
 
         <div className="watch-playback-actions">
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            disabled={!canControl}
+            disabled={!canControl || !current}
             onClick={emitPlayToggle}
           >
             {videoState?.playing ? <Pause size={14} /> : <Play size={14} />}
@@ -336,7 +369,7 @@ export default function WatchParty({
             type="button"
             className="btn btn-secondary btn-sm"
             disabled={!canControl || queue.length === 0}
-            onClick={() => socket.emit('video:queue-play-next')}
+            onClick={() => socket.emit('video:queue-play-next', { playId: videoState.playId })}
           >
             <SkipForward size={14} />
             次の動画
@@ -422,7 +455,7 @@ export default function WatchParty({
           <div className="panel-header">
             <h3>
               <Sparkles size={16} color="var(--accent)" />
-              おすすめ・すぐ試せる動画
+              作業用BGM
             </h3>
           </div>
           <div className="preset-chips">

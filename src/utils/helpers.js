@@ -13,8 +13,15 @@ const ROOM_WORDS = ['cafe', 'lounge', 'cinema', 'study', 'club', 'room', 'chill'
 
 export function generateRoomCode() {
   const word = ROOM_WORDS[Math.floor(Math.random() * ROOM_WORDS.length)];
-  const num = Math.floor(100 + Math.random() * 900);
-  return `${word}-${num}`;
+  return `${word}-${randomToken(6)}`;
+}
+
+// No look-alike characters (0/o, 1/l/i), because room IDs get read out loud and typed in
+const TOKEN_CHARS = 'abcdefghjkmnpqrstuvwxyz23456789';
+
+export function randomToken(length) {
+  const bytes = crypto.getRandomValues(new Uint8Array(length));
+  return Array.from(bytes, (b) => TOKEN_CHARS[b % TOKEN_CHARS.length]).join('');
 }
 
 export function getInitials(name = '?') {
@@ -34,6 +41,19 @@ export function formatDuration(totalSec) {
   const m = Math.floor(sec / 60);
   const s = sec % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function formatStudyTime(totalSec) {
+  const min = Math.floor(totalSec / 60);
+  const h = Math.floor(min / 60);
+  return h > 0 ? `${h}時間${min % 60}分` : `${min}分`;
+}
+
+// Where the shared video should be right now, given when its state reached this device
+export function getVideoTime(state) {
+  const base = state?.currentTime || 0;
+  if (!state?.playing) return base;
+  return base + ((Date.now() - (state.receivedAt || Date.now())) / 1000) * (state.playbackRate || 1);
 }
 
 export function parseVideoUrl(input = '') {
@@ -89,13 +109,18 @@ export function parseVideoUrl(input = '') {
     }
 
     // Direct video file URL (mp4/webm/ogg/mov)
-    if (/\.(mp4|webm|ogg|mov)(\?.*)?$/i.test(url.pathname + url.search) || url.protocol.startsWith('http')) {
-      const namePart = url.pathname.split('/').pop() || '動画ファイル';
+    if (url.protocol === 'http:' || url.protocol === 'https:') {
+      let namePart = url.pathname.split('/').pop() || '動画ファイル';
+      try {
+        namePart = decodeURIComponent(namePart);
+      } catch {
+        // Keep the raw name when it is not valid percent-encoding
+      }
       return {
         type: 'direct',
         videoId: '',
         url: raw,
-        title: decodeURIComponent(namePart).slice(0, 80),
+        title: namePart.slice(0, 80),
       };
     }
   } catch {
@@ -124,6 +149,7 @@ export function playChime() {
       osc.start(ctx.currentTime + i * 0.12);
       osc.stop(ctx.currentTime + i * 0.12 + 0.6);
     });
+    setTimeout(() => ctx.close().catch(() => {}), 1500);
   } catch {
     // Ignore audio context autoplay errors
   }

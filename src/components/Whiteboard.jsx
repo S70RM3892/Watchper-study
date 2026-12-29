@@ -18,6 +18,11 @@ const BOARD_COLORS = [
   '#94a3b8',
 ];
 
+// The server keeps at most 600 points per stroke: longer ones are sent in connected pieces
+const MAX_STROKE_POINTS = 500;
+
+const newStrokeId = () => `st-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
 function drawStroke(ctx, stroke, width, height) {
   if (!stroke || !stroke.points || stroke.points.length < 1) return;
   ctx.save();
@@ -53,6 +58,16 @@ function drawStroke(ctx, stroke, width, height) {
   ctx.restore();
 }
 
+// Draw in CSS pixels on a canvas that has the screen's real resolution
+function drawOnCanvas(canvas, stroke) {
+  const ctx = canvas.getContext('2d');
+  const scale = window.devicePixelRatio || 1;
+  ctx.save();
+  ctx.scale(scale, scale);
+  drawStroke(ctx, stroke, canvas.width / scale, canvas.height / scale);
+  ctx.restore();
+}
+
 export default function Whiteboard({ socket, strokes, onLocalStroke, onToast }) {
   const canvasRef = useRef(null);
   const wrapRef = useRef(null);
@@ -71,8 +86,10 @@ export default function Whiteboard({ socket, strokes, onLocalStroke, onToast }) 
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     for (const s of strokes) {
-      drawStroke(ctx, s, canvas.width, canvas.height);
+      drawOnCanvas(canvas, s);
     }
+    // Someone else's stroke must not wipe the one being drawn right now
+    if (currentStrokeRef.current) drawOnCanvas(canvas, currentStrokeRef.current);
   }, [strokes]);
 
   useEffect(() => {
@@ -81,17 +98,14 @@ export default function Whiteboard({ socket, strokes, onLocalStroke, onToast }) 
       const canvas = canvasRef.current;
       if (!wrap || !canvas) return;
       const rect = wrap.getBoundingClientRect();
-      canvas.width = Math.max(1, Math.floor(rect.width));
-      canvas.height = Math.max(1, Math.floor(rect.height));
+      const scale = window.devicePixelRatio || 1;
+      canvas.width = Math.max(1, Math.floor(rect.width * scale));
+      canvas.height = Math.max(1, Math.floor(rect.height * scale));
       redrawAll();
     };
     resize();
     window.addEventListener('resize', resize);
     return () => window.removeEventListener('resize', resize);
-  }, [redrawAll]);
-
-  useEffect(() => {
-    redrawAll();
   }, [redrawAll]);
 
   useEffect(() => {
@@ -135,14 +149,13 @@ export default function Whiteboard({ socket, strokes, onLocalStroke, onToast }) 
     drawingRef.current = true;
     const pt = getNormPoint(e);
     currentStrokeRef.current = {
-      id: `st-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: newStrokeId(),
       tool,
       color,
       size,
       points: [pt],
     };
-    const canvas = canvasRef.current;
-    drawStroke(canvas.getContext('2d'), currentStrokeRef.current, canvas.width, canvas.height);
+    drawOnCanvas(canvasRef.current, currentStrokeRef.current);
   };
 
   const handlePointerMove = (e) => {
@@ -155,29 +168,32 @@ export default function Whiteboard({ socket, strokes, onLocalStroke, onToast }) 
 
     if (!drawingRef.current || !currentStrokeRef.current) return;
     currentStrokeRef.current.points.push(pt);
-    const canvas = canvasRef.current;
-    const ctx = canvas.getContext('2d');
     const pts = currentStrokeRef.current.points;
-    if (pts.length >= 2) {
-      drawStroke(
-        ctx,
-        {
-          ...currentStrokeRef.current,
-          points: [pts[pts.length - 2], pts[pts.length - 1]],
-        },
-        canvas.width,
-        canvas.height
-      );
+    drawOnCanvas(canvasRef.current, { ...currentStrokeRef.current, points: pts.slice(-2) });
+    if (pts.length >= MAX_STROKE_POINTS) {
+      const rest = { ...currentStrokeRef.current, id: newStrokeId(), points: [pt] };
+      commitStroke();
+      currentStrokeRef.current = rest;
     }
+  };
+
+  const commitStroke = () => {
+    const finishedStroke = currentStrokeRef.current;
+    currentStrokeRef.current = null;
+    onLocalStroke?.(finishedStroke);
+    socket.emit('board:stroke', finishedStroke);
   };
 
   const handlePointerUp = () => {
     if (!drawingRef.current || !currentStrokeRef.current) return;
     drawingRef.current = false;
-    const finishedStroke = currentStrokeRef.current;
-    onLocalStroke?.(finishedStroke);
-    socket.emit('board:stroke', finishedStroke);
-    currentStrokeRef.current = null;
+    commitStroke();
+  };
+
+  const handleClear = () => {
+    if (strokes.length > 0 && window.confirm('全員のボードをすべて消します。元に戻せません。')) {
+      socket.emit('board:clear');
+    }
   };
 
   const handleDownload = () => {
@@ -276,7 +292,7 @@ export default function Whiteboard({ socket, strokes, onLocalStroke, onToast }) 
             type="button"
             className="tool-btn"
             title="すべて消去"
-            onClick={() => socket.emit('board:clear')}
+            onClick={handleClear}
           >
             <Trash2 size={17} />
           </button>
@@ -290,6 +306,7 @@ export default function Whiteboard({ socket, strokes, onLocalStroke, onToast }) 
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerLeave={handlePointerUp}
+          onPointerCancel={handlePointerUp}
         />
         {Object.values(cursors).map((c) => (
           <div

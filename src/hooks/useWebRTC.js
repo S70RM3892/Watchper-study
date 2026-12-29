@@ -26,11 +26,24 @@ export function useWebRTC({ socket, selfId, users, screenSharerId, onToast }) {
   const audioCtxRef = useRef(null);
   const voiceJoinedRef = useRef(false);
   const deafenedRef = useRef(false);
-  const usersRef = useRef(users);
+  const joiningVoiceRef = useRef(false);
+  const unmountedRef = useRef(false);
+  const mutedRef = useRef(true);
+  const prevSelfIdRef = useRef(selfId);
+  const pendingCandidatesRef = useRef(new Map()); // `${channel}:${peerId}` -> candidates
+  const [retryTick, setRetryTick] = useState(0); // bumped to rebuild failed connections
 
   voiceJoinedRef.current = voiceJoined;
   deafenedRef.current = deafened;
-  usersRef.current = users;
+  mutedRef.current = muted;
+
+  const sendSignal = useCallback(
+    (to, channel, signal) => {
+      // Never buffer signals while offline: they would be useless after the reconnect
+      if (socket.connected) socket.emit('webrtc:signal', { to, channel, signal });
+    },
+    [socket]
+  );
 
   const ensureRemoteAudioEl = useCallback((peerId) => {
     let el = remoteAudiosRef.current.get(peerId);
@@ -46,17 +59,10 @@ export function useWebRTC({ socket, selfId, users, screenSharerId, onToast }) {
     return el;
   }, []);
 
-  const cleanupPeer = useCallback((peerId) => {
-    const apc = audioPeersRef.current.get(peerId);
-    if (apc) {
-      apc.close();
-      audioPeersRef.current.delete(peerId);
-    }
-    const spc = screenPeersRef.current.get(peerId);
-    if (spc) {
-      spc.close();
-      screenPeersRef.current.delete(peerId);
-    }
+  const closeAudioPeer = useCallback((peerId) => {
+    audioPeersRef.current.get(peerId)?.close();
+    audioPeersRef.current.delete(peerId);
+    pendingCandidatesRef.current.delete(`audio:${peerId}`);
     const audioEl = remoteAudiosRef.current.get(peerId);
     if (audioEl) {
       audioEl.srcObject = null;
@@ -65,106 +71,69 @@ export function useWebRTC({ socket, selfId, users, screenSharerId, onToast }) {
     }
   }, []);
 
-  const createAudioPeer = useCallback(
-    (peerId, initiator) => {
-      if (audioPeersRef.current.has(peerId)) {
-        return audioPeersRef.current.get(peerId);
-      }
-      const pc = new RTCPeerConnection(ICE_SERVERS);
-      audioPeersRef.current.set(peerId, pc);
+  const closeScreenPeer = useCallback((peerId) => {
+    screenPeersRef.current.get(peerId)?.close();
+    screenPeersRef.current.delete(peerId);
+    pendingCandidatesRef.current.delete(`screen:${peerId}`);
+  }, []);
 
-      if (localAudioStreamRef.current) {
-        localAudioStreamRef.current.getTracks().forEach((track) => {
-          pc.addTrack(track, localAudioStreamRef.current);
-        });
-      }
+  // Shared by both channels: open a fresh connection, replacing any previous one with this peer
+  const createPeer = useCallback(
+    (channel, peerId, { initiator, stream, onTrack }) => {
+      const peers = channel === 'screen' ? screenPeersRef.current : audioPeersRef.current;
+      const closePeer = channel === 'screen' ? closeScreenPeer : closeAudioPeer;
+      closePeer(peerId);
+
+      const pc = new RTCPeerConnection(ICE_SERVERS);
+      peers.set(peerId, pc);
+      stream?.getTracks().forEach((track) => pc.addTrack(track, stream));
 
       pc.onicecandidate = (event) => {
         if (event.candidate) {
-          socket.emit('webrtc:signal', {
-            to: peerId,
-            channel: 'audio',
-            signal: { type: 'candidate', candidate: event.candidate },
-          });
+          sendSignal(peerId, channel, { type: 'candidate', candidate: event.candidate });
         }
       };
-
-      pc.ontrack = (event) => {
-        const audioEl = ensureRemoteAudioEl(peerId);
-        audioEl.srcObject = event.streams[0];
-        audioEl.play().catch(() => {});
-      };
-
+      pc.ontrack = onTrack;
       pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-          audioPeersRef.current.delete(peerId);
+        if (pc.connectionState === 'failed' && peers.get(peerId) === pc) {
+          closePeer(peerId);
+          setRetryTick((n) => n + 1);
         }
       };
 
       if (initiator) {
-        pc.createOffer({ offerToReceiveAudio: true })
+        pc.createOffer({ offerToReceiveAudio: channel === 'audio' })
           .then((offer) => pc.setLocalDescription(offer))
-          .then(() => {
-            socket.emit('webrtc:signal', {
-              to: peerId,
-              channel: 'audio',
-              signal: { type: 'sdp', sdp: pc.localDescription },
-            });
-          })
+          .then(() => sendSignal(peerId, channel, { type: 'sdp', sdp: pc.localDescription }))
           .catch(() => {});
       }
-
       return pc;
     },
-    [ensureRemoteAudioEl, socket]
+    [closeAudioPeer, closeScreenPeer, sendSignal]
+  );
+
+  const createAudioPeer = useCallback(
+    (peerId, initiator) =>
+      createPeer('audio', peerId, {
+        initiator,
+        stream: localAudioStreamRef.current,
+        onTrack: (event) => {
+          const audioEl = ensureRemoteAudioEl(peerId);
+          audioEl.srcObject = event.streams[0];
+          audioEl.play().catch(() => {});
+        },
+      }),
+    [createPeer, ensureRemoteAudioEl]
   );
 
   const createScreenPeer = useCallback(
-    (peerId, isSender) => {
-      const existing = screenPeersRef.current.get(peerId);
-      if (existing) {
-        existing.close();
-        screenPeersRef.current.delete(peerId);
-      }
-      const pc = new RTCPeerConnection(ICE_SERVERS);
-      screenPeersRef.current.set(peerId, pc);
-
-      if (isSender && localScreenStreamRef.current) {
-        localScreenStreamRef.current.getTracks().forEach((track) => {
-          pc.addTrack(track, localScreenStreamRef.current);
-        });
-      }
-
-      pc.onicecandidate = (event) => {
-        if (event.candidate) {
-          socket.emit('webrtc:signal', {
-            to: peerId,
-            channel: 'screen',
-            signal: { type: 'candidate', candidate: event.candidate },
-          });
-        }
-      };
-
-      pc.ontrack = (event) => {
-        setRemoteScreenStream(event.streams[0]);
-      };
-
-      if (isSender) {
-        pc.createOffer()
-          .then((offer) => pc.setLocalDescription(offer))
-          .then(() => {
-            socket.emit('webrtc:signal', {
-              to: peerId,
-              channel: 'screen',
-              signal: { type: 'sdp', sdp: pc.localDescription },
-            });
-          })
-          .catch(() => {});
-      }
-
-      return pc;
-    },
-    [socket]
+    (peerId, isSender) =>
+      createPeer('screen', peerId, {
+        initiator: isSender,
+        stream: isSender ? localScreenStreamRef.current : null,
+        onTrack: (event) => setRemoteScreenStream(event.streams[0]),
+      }),
+    [createPeer]
   );
 
   const startSpeakingDetector = useCallback(
@@ -210,9 +179,13 @@ export function useWebRTC({ socket, selfId, users, screenSharerId, onToast }) {
     [socket]
   );
 
+  // Connections themselves are opened by the effect below, once everyone knows who is in the call
   const joinVoice = useCallback(async () => {
+    if (joiningVoiceRef.current || voiceJoinedRef.current) return;
+    joiningVoiceRef.current = true;
+    let stream = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
@@ -220,32 +193,26 @@ export function useWebRTC({ socket, selfId, users, screenSharerId, onToast }) {
         },
         video: false,
       });
-      localAudioStreamRef.current = stream;
-      setVoiceJoined(true);
-      setMuted(false);
-      socket.emit('user:status', { voiceJoined: true, muted: false, speaking: false });
-      startSpeakingDetector(stream);
-
-      // Connect to existing peers
-      usersRef.current.forEach((u) => {
-        if (u.id !== selfId) {
-          createAudioPeer(u.id, true);
-        }
-      });
-      onToast?.('ボイス通話に参加しました 🎙');
     } catch {
       // Allow listen-only mode if mic is unavailable/denied
-      setVoiceJoined(true);
-      setMuted(true);
-      socket.emit('user:status', { voiceJoined: true, muted: true });
-      usersRef.current.forEach((u) => {
-        if (u.id !== selfId) {
-          createAudioPeer(u.id, true);
-        }
-      });
-      onToast?.('マイクが見つからないか許可されていないため、聞き専モードで参加しました');
     }
-  }, [createAudioPeer, onToast, selfId, socket, startSpeakingDetector]);
+    joiningVoiceRef.current = false;
+    if (unmountedRef.current) {
+      stream?.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    localAudioStreamRef.current = stream;
+    voiceJoinedRef.current = true;
+    setVoiceJoined(true);
+    setMuted(!stream);
+    socket.emit('user:status', { voiceJoined: true, muted: !stream, speaking: false });
+    if (stream) startSpeakingDetector(stream);
+    onToast?.(
+      stream
+        ? 'ボイス通話に参加しました 🎙'
+        : 'マイクが見つからないか許可されていないため、聞き専モードで参加しました'
+    );
+  }, [onToast, socket, startSpeakingDetector]);
 
   const leaveVoice = useCallback(() => {
     if (speakingIntervalRef.current) {
@@ -260,19 +227,14 @@ export function useWebRTC({ socket, selfId, users, screenSharerId, onToast }) {
       localAudioStreamRef.current.getTracks().forEach((t) => t.stop());
       localAudioStreamRef.current = null;
     }
-    audioPeersRef.current.forEach((pc) => pc.close());
-    audioPeersRef.current.clear();
-    remoteAudiosRef.current.forEach((el) => {
-      el.srcObject = null;
-      el.remove();
-    });
-    remoteAudiosRef.current.clear();
+    [...audioPeersRef.current.keys()].forEach(closeAudioPeer);
 
+    voiceJoinedRef.current = false;
     setVoiceJoined(false);
     setMuted(true);
     setSpeaking(false);
     socket.emit('user:status', { voiceJoined: false, muted: true, speaking: false });
-  }, [socket]);
+  }, [closeAudioPeer, socket]);
 
   const toggleMute = useCallback(async () => {
     if (!voiceJoinedRef.current) {
@@ -311,10 +273,9 @@ export function useWebRTC({ socket, selfId, users, screenSharerId, onToast }) {
     }
     setLocalScreenStream(null);
     setIsScreenSharing(false);
-    screenPeersRef.current.forEach((pc) => pc.close());
-    screenPeersRef.current.clear();
+    [...screenPeersRef.current.keys()].forEach(closeScreenPeer);
     socket.emit('screen:stop');
-  }, [socket]);
+  }, [closeScreenPeer, socket]);
 
   const startScreenShare = useCallback(async () => {
     if (!navigator.mediaDevices?.getDisplayMedia) {
@@ -326,6 +287,9 @@ export function useWebRTC({ socket, selfId, users, screenSharerId, onToast }) {
         video: { cursor: 'always' },
         audio: true,
       });
+      // Drop the connections we were watching someone else through: they only receive
+      [...screenPeersRef.current.keys()].forEach(closeScreenPeer);
+      setRemoteScreenStream(null);
       localScreenStreamRef.current = stream;
       setLocalScreenStream(stream);
       setIsScreenSharing(true);
@@ -335,78 +299,148 @@ export function useWebRTC({ socket, selfId, users, screenSharerId, onToast }) {
         stopScreenShare();
       };
 
-      usersRef.current.forEach((u) => {
-        if (u.id !== selfId) {
-          createScreenPeer(u.id, true);
-        }
-      });
       onToast?.('画面共有を開始しました');
     } catch {
       onToast?.('画面共有がキャンセルされました');
     }
-  }, [createScreenPeer, onToast, selfId, socket, stopScreenShare]);
+  }, [closeScreenPeer, onToast, socket, stopScreenShare]);
+
+  // Keep the open connections in line with who is in the room, in the call, and sharing.
+  // Running this on every member update also covers late joiners, reconnects and failures.
+  useEffect(() => {
+    if (prevSelfIdRef.current !== selfId) {
+      // Reconnected under a new id: the others have dropped us, so start over
+      prevSelfIdRef.current = selfId;
+      [...audioPeersRef.current.keys()].forEach(closeAudioPeer);
+      [...screenPeersRef.current.keys()].forEach(closeScreenPeer);
+      if (voiceJoinedRef.current) {
+        socket.emit('user:status', {
+          voiceJoined: true,
+          muted: mutedRef.current,
+          deafened: deafenedRef.current,
+        });
+      }
+      if (localScreenStreamRef.current) socket.emit('screen:start');
+    }
+
+    const others = new Map(users.filter((u) => u.id !== selfId).map((u) => [u.id, u]));
+
+    for (const peerId of [...audioPeersRef.current.keys()]) {
+      if (!others.get(peerId)?.voiceJoined) closeAudioPeer(peerId);
+    }
+    if (voiceJoined) {
+      for (const peer of others.values()) {
+        // Exactly one side of each pair makes the offer, so offers never collide
+        if (peer.voiceJoined && selfId < peer.id && !audioPeersRef.current.has(peer.id)) {
+          createAudioPeer(peer.id, true);
+        }
+      }
+    }
+
+    for (const peerId of [...screenPeersRef.current.keys()]) {
+      if (!others.has(peerId)) closeScreenPeer(peerId);
+    }
+  }, [
+    closeAudioPeer,
+    closeScreenPeer,
+    createAudioPeer,
+    retryTick,
+    selfId,
+    socket,
+    users,
+    voiceJoined,
+  ]);
 
   // Socket signaling handlers
   useEffect(() => {
     if (!socket) return;
 
-    const handlePeerJoined = ({ socketId }) => {
-      if (localScreenStreamRef.current) {
-        createScreenPeer(socketId, true);
-      }
-      if (voiceJoinedRef.current) {
-        createAudioPeer(socketId, true);
-      }
-    };
-
-    const handlePeerLeft = ({ socketId }) => {
-      cleanupPeer(socketId);
-    };
-
     const handleSignal = async ({ from, signal, channel }) => {
-      const mapRef = channel === 'screen' ? screenPeersRef : audioPeersRef;
-      let pc = mapRef.current.get(from);
-      if (!pc) {
-        pc = channel === 'screen' ? createScreenPeer(from, false) : createAudioPeer(from, false);
-      }
+      const isScreen = channel === 'screen';
+      // Nobody hears the call without having joined it
+      if (!isScreen && !voiceJoinedRef.current) return;
+      const peers = isScreen ? screenPeersRef.current : audioPeersRef.current;
+      const pendingKey = `${channel}:${from}`;
+
       try {
-        if (signal.type === 'sdp') {
-          await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
-          if (signal.sdp.type === 'offer') {
-            const answer = await pc.createAnswer();
-            await pc.setLocalDescription(answer);
-            socket.emit('webrtc:signal', {
-              to: from,
-              channel,
-              signal: { type: 'sdp', sdp: pc.localDescription },
-            });
+        if (signal.type === 'candidate' && signal.candidate) {
+          const pc = peers.get(from);
+          if (pc?.remoteDescription) {
+            await pc.addIceCandidate(signal.candidate);
+          } else {
+            // Candidates often overtake the description they belong to
+            const waiting = pendingCandidatesRef.current.get(pendingKey) || [];
+            pendingCandidatesRef.current.set(pendingKey, [...waiting, signal.candidate]);
           }
-        } else if (signal.type === 'candidate' && signal.candidate) {
-          await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+          return;
+        }
+        if (signal.type === 'request') {
+          if (isScreen && localScreenStreamRef.current) createScreenPeer(from, true);
+          return;
+        }
+        if (signal.type !== 'sdp') return;
+
+        const isOffer = signal.sdp.type === 'offer';
+        const pc = isOffer
+          ? (isScreen ? createScreenPeer : createAudioPeer)(from, false)
+          : peers.get(from);
+        if (!pc) return;
+        await pc.setRemoteDescription(signal.sdp);
+        const waiting = pendingCandidatesRef.current.get(pendingKey) || [];
+        pendingCandidatesRef.current.delete(pendingKey);
+        for (const candidate of waiting) await pc.addIceCandidate(candidate);
+        if (isOffer) {
+          await pc.setLocalDescription(await pc.createAnswer());
+          sendSignal(from, channel, { type: 'sdp', sdp: pc.localDescription });
         }
       } catch {
-        // Ignore transient signaling errors
+        // The connection was replaced or closed meanwhile
       }
     };
 
     const handleScreenStopped = ({ socketId }) => {
       if (socketId !== selfId) {
+        closeScreenPeer(socketId);
         setRemoteScreenStream(null);
       }
     };
 
-    socket.on('webrtc:peer-joined', handlePeerJoined);
-    socket.on('webrtc:peer-left', handlePeerLeft);
+    // Someone else took over the shared screen
+    const handleScreenStarted = ({ socketId }) => {
+      if (socketId !== selfId && localScreenStreamRef.current) {
+        stopScreenShare();
+        onToast?.('ほかのメンバーが画面共有を始めたため、あなたの共有を停止しました');
+      }
+    };
+
     socket.on('webrtc:signal', handleSignal);
     socket.on('screen:stopped', handleScreenStopped);
+    socket.on('screen:started', handleScreenStarted);
 
     return () => {
-      socket.off('webrtc:peer-joined', handlePeerJoined);
-      socket.off('webrtc:peer-left', handlePeerLeft);
       socket.off('webrtc:signal', handleSignal);
       socket.off('screen:stopped', handleScreenStopped);
+      socket.off('screen:started', handleScreenStarted);
     };
-  }, [cleanupPeer, createAudioPeer, createScreenPeer, selfId, socket]);
+  }, [
+    closeScreenPeer,
+    createAudioPeer,
+    createScreenPeer,
+    onToast,
+    selfId,
+    sendSignal,
+    socket,
+    stopScreenShare,
+  ]);
+
+  // Viewers ask for the screen once they are listening. If the sharer offered on its own, the
+  // offer could arrive before a late joiner is ready for it and would be lost.
+  // Declared after the signaling handlers so that those are registered first.
+  useEffect(() => {
+    if (screenSharerId && screenSharerId !== selfId) {
+      sendSignal(screenSharerId, 'screen', { type: 'request' });
+    }
+  }, [retryTick, screenSharerId, selfId, sendSignal]);
 
   // Clear remote stream if nobody is sharing
   useEffect(() => {
@@ -417,7 +451,9 @@ export function useWebRTC({ socket, selfId, users, screenSharerId, onToast }) {
 
   // Cleanup on unmount
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
       if (speakingIntervalRef.current) clearInterval(speakingIntervalRef.current);
       if (audioCtxRef.current) audioCtxRef.current.close().catch(() => {});
       localAudioStreamRef.current?.getTracks().forEach((t) => t.stop());

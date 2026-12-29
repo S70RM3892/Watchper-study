@@ -1,7 +1,19 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import Lobby from './components/Lobby.jsx';
 import RoomShell from './components/RoomShell.jsx';
-import { getSocket } from './utils/socket.js';
+import { getSession, getSocket, sessionKey, setSession } from './utils/socket.js';
+import { loadRoomBackup, saveRoomBackup } from './utils/storage.js';
+import { playChime } from './utils/helpers.js';
+
+const stampVideo = (video) => ({ ...video, receivedAt: Date.now() });
+
+function completionMessage({ mode, nextMode }) {
+  if (mode === 'focus') {
+    return nextMode === 'long' ? '集中おわり。15分の長休憩を開始' : '集中おわり。5分休憩を開始';
+  }
+  if (mode === 'custom') return '時間終了。すぐ採点・復習に入ろう';
+  return '休憩おわり。次の集中を始めよう';
+}
 
 export default function App() {
   const [socket] = useState(() => getSocket());
@@ -9,6 +21,7 @@ export default function App() {
   const [selfId, setSelfId] = useState(null);
   const [reactions, setReactions] = useState([]);
   const [toasts, setToasts] = useState([]);
+  const [connected, setConnected] = useState(true);
   const [initialRoomId] = useState(() => {
     const params = new URLSearchParams(window.location.search);
     return (params.get('room') || '').trim().toLowerCase();
@@ -22,12 +35,56 @@ export default function App() {
     }, 3000);
   }, []);
 
+  const enterRoom = useCallback(
+    (res) => {
+      setSelfId(res.selfId);
+      setRoom({ ...res.room, video: stampVideo(res.room.video) });
+      // The server forgot this room (restart, long absence): give it back what we still have
+      const backup = res.room.study.restorable && loadRoomBackup(res.room.id);
+      if (backup) socket.emit('study:restore', { notes: backup.notes, todos: backup.todos });
+    },
+    [socket]
+  );
+
+  const resetToLobby = useCallback(() => {
+    setSession(null);
+    setRoom(null);
+    setSelfId(null);
+    setReactions([]);
+  }, []);
+
+  // The handshake already rejoined the room and buffered edits were sent: fetch the result
   useEffect(() => {
+    const onConnect = () => {
+      setConnected(true);
+      if (!getSession()) return;
+      socket.emit('room:sync', {}, (res) => {
+        if (res?.ok) {
+          enterRoom(res);
+        } else {
+          resetToLobby();
+          addToast('ルームに再接続できませんでした。入り直してください');
+        }
+      });
+    };
+    const onDisconnect = () => setConnected(false);
+    socket.on('connect', onConnect);
+    socket.on('disconnect', onDisconnect);
+    return () => {
+      socket.off('connect', onConnect);
+      socket.off('disconnect', onDisconnect);
+    };
+  }, [addToast, enterRoom, resetToLobby, socket]);
+
+  useEffect(() => {
+    const onNotice = ({ message }) => addToast(message);
+
     const onUsersUpdate = ({ users, hostId, screenSharerId }) => {
       setRoom((prev) => (prev ? { ...prev, users, hostId, screenSharerId } : prev));
     };
 
     const onModeChanged = ({ mode }) => {
+      if (getSession()) setSession({ ...getSession(), mode });
       setRoom((prev) => (prev ? { ...prev, activeMode: mode } : prev));
     };
 
@@ -49,7 +106,7 @@ export default function App() {
     };
 
     const onVideoState = (videoState) => {
-      setRoom((prev) => (prev ? { ...prev, video: videoState } : prev));
+      setRoom((prev) => (prev ? { ...prev, video: stampVideo(videoState) } : prev));
     };
 
     const onVideoQueue = (queue) => {
@@ -91,11 +148,24 @@ export default function App() {
       setRoom((prev) => (prev ? { ...prev, study: { ...prev.study, timer } } : prev));
     };
 
+    const onTimerComplete = (result) => {
+      playChime();
+      addToast(`⏰ ${completionMessage(result)}`);
+    };
+
+    const onFocusLockChanged = ({ enabled }) => {
+      setRoom((prev) => (prev ? { ...prev, study: { ...prev.study, focusLock: enabled } } : prev));
+    };
+
     const onNotesUpdate = ({ notes }) => {
+      const session = getSession();
+      if (session) saveRoomBackup(session.roomId, { notes });
       setRoom((prev) => (prev ? { ...prev, study: { ...prev.study, notes } } : prev));
     };
 
     const onTodosUpdate = (todos) => {
+      const session = getSession();
+      if (session) saveRoomBackup(session.roomId, { todos });
       setRoom((prev) => (prev ? { ...prev, study: { ...prev.study, todos } } : prev));
     };
 
@@ -115,6 +185,9 @@ export default function App() {
       setRoom((prev) => (prev ? { ...prev, play: { ...prev.play, reaction } } : prev));
     };
 
+    socket.on('room:notice', onNotice);
+    socket.on('study:timer-complete', onTimerComplete);
+    socket.on('study:focus-lock-changed', onFocusLockChanged);
     socket.on('users:update', onUsersUpdate);
     socket.on('room:mode-changed', onModeChanged);
     socket.on('room:name-changed', onNameChanged);
@@ -137,6 +210,9 @@ export default function App() {
     socket.on('play:reaction-update', onReactionUpdate);
 
     return () => {
+      socket.off('room:notice', onNotice);
+      socket.off('study:timer-complete', onTimerComplete);
+      socket.off('study:focus-lock-changed', onFocusLockChanged);
       socket.off('users:update', onUsersUpdate);
       socket.off('room:mode-changed', onModeChanged);
       socket.off('room:name-changed', onNameChanged);
@@ -158,18 +234,23 @@ export default function App() {
       socket.off('play:ttt-update', onTttUpdate);
       socket.off('play:reaction-update', onReactionUpdate);
     };
-  }, [socket]);
+  }, [addToast, socket]);
 
-  // Keep Whiteboard local stroke immediately visible in room state
   const handleJoin = ({ roomId, roomName, name, color }) =>
     new Promise((resolve, reject) => {
-      socket.emit('room:join', { roomId, roomName, name, color }, (res) => {
-        if (!res?.ok) {
-          reject(new Error(res?.error || '参加に失敗しました'));
+      const info = { roomId, roomName, name, color };
+      socket.timeout(10000).emit('room:join', { ...info, sessionKey }, (err, res) => {
+        if (err || !res?.ok) {
+          reject(new Error(res?.error || 'サーバーに接続できません。少し待ってもう一度試してください'));
           return;
         }
-        setSelfId(res.selfId);
-        setRoom(res.room);
+        setSession({
+          ...info,
+          roomId: res.room.id,
+          roomName: res.room.name,
+          mode: res.room.activeMode,
+        });
+        enterRoom(res);
         const url = new URL(window.location.href);
         url.searchParams.set('room', res.room.id);
         window.history.replaceState({}, '', url.toString());
@@ -180,13 +261,18 @@ export default function App() {
 
   const handleLeaveRoom = () => {
     socket.emit('room:leave');
-    setRoom(null);
-    setSelfId(null);
-    setReactions([]);
+    resetToLobby();
     const url = new URL(window.location.href);
     url.searchParams.delete('room');
     window.history.replaceState({}, '', url.toString());
   };
+
+  // The server echoes notes to the other members only
+  const handleLocalNotes = useCallback((notes) => {
+    const session = getSession();
+    if (session) saveRoomBackup(session.roomId, { notes });
+    setRoom((prev) => (prev ? { ...prev, study: { ...prev.study, notes } } : prev));
+  }, []);
 
   const handleLocalStroke = useCallback((stroke) => {
     setRoom((prev) =>
@@ -211,6 +297,12 @@ export default function App() {
         </div>
       )}
 
+      {room && !connected && (
+        <div className="connection-banner" role="status">
+          接続が切れました。自動で再接続しています…
+        </div>
+      )}
+
       {!room ? (
         <Lobby initialRoomId={initialRoomId} onJoin={handleJoin} />
       ) : (
@@ -220,6 +312,7 @@ export default function App() {
           selfId={selfId}
           reactions={reactions}
           onLocalStroke={handleLocalStroke}
+          onLocalNotes={handleLocalNotes}
           onLeaveRoom={handleLeaveRoom}
           onToast={addToast}
         />

@@ -255,7 +255,7 @@ export default function Lobby({ initialRoomId = '', onJoin }) {
                   className="input"
                   type="text"
                   maxLength={32}
-                  placeholder="例: cafe-482"
+                  placeholder="例: study-k7m2xp"
                   value={roomId}
                   onChange={(e) => setRoomId(e.target.value)}
                 />
