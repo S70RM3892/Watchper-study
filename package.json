@@ -1,0 +1,27 @@
+{
+  "name": "watchper-study",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "みんなで通話しながら動画ウォッチパーティー・画面共有・ホワイトボード・勉強タイマー・ミニゲームが楽しめるオールインワン・ハングアウトWebアプリ",
+  "scripts": {
+    "dev": "concurrently -k -n server,client -c yellow,cyan \"node --watch server/index.js\" \"vite\"",
+    "dev:server": "node --watch server/index.js",
+    "dev:client": "vite",
+    "build": "vite build",
+    "start": "node server/index.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "lucide-react": "^0.469.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "socket.io": "^4.8.1",
+    "socket.io-client": "^4.8.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "vite": "^6.0.7"
+  }
+}

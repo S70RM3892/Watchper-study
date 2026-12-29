@@ -1,0 +1,217 @@
+import React, { useState } from 'react';
+import {
+  PlayCircle,
+  Monitor,
+  PenTool,
+  Timer,
+  Gamepad2,
+  Copy,
+  PanelRightClose,
+  PanelRightOpen,
+} from 'lucide-react';
+import WatchParty from './WatchParty.jsx';
+import ScreenShare from './ScreenShare.jsx';
+import Whiteboard from './Whiteboard.jsx';
+import StudyHub from './StudyHub.jsx';
+import PlayHub from './PlayHub.jsx';
+import Sidebar from './Sidebar.jsx';
+import VoiceBar from './VoiceBar.jsx';
+import { useWebRTC } from '../hooks/useWebRTC.js';
+import { copyToClipboard } from '../utils/helpers.js';
+
+const MODES = [
+  { id: 'watch', label: '動画', icon: PlayCircle },
+  { id: 'screen', label: '画面共有', icon: Monitor },
+  { id: 'board', label: 'ボード', icon: PenTool },
+  { id: 'study', label: '勉強', icon: Timer },
+  { id: 'play', label: 'あそび', icon: Gamepad2 },
+];
+
+export default function RoomShell({
+  socket,
+  room,
+  selfId,
+  reactions,
+  onLocalStroke,
+  onLeaveRoom,
+  onToast,
+}) {
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+
+  const webrtc = useWebRTC({
+    socket,
+    selfId,
+    users: room.users,
+    screenSharerId: room.screenSharerId,
+    onToast,
+  });
+
+  const isHost = room.hostId === selfId;
+  const inviteUrl = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(room.id)}`;
+
+  const handleCopyInvite = () => {
+    copyToClipboard(inviteUrl)
+      .then(() => onToast('招待URLをコピーしました！友達に送ろう'))
+      .catch(() => onToast(`招待ID: ${room.id}`));
+  };
+
+  const handleToggleScreenShare = () => {
+    if (webrtc.isScreenSharing) {
+      webrtc.stopScreenShare();
+    } else {
+      webrtc.startScreenShare();
+    }
+  };
+
+  const handleModeSelect = (modeId) => {
+    socket.emit('room:set-mode', { mode: modeId, broadcast: true });
+  };
+
+  return (
+    <div className={`room-shell ${sidebarOpen ? '' : 'sidebar-hidden'}`}>
+      {/* Top Navigation */}
+      <header className="topbar">
+        <div className="topbar-left">
+          <span className="brand-icon" style={{ width: 30, height: 30, borderRadius: 8 }}>
+            <PlayCircle size={17} strokeWidth={2.4} />
+          </span>
+          <div className="room-title-block">
+            <h1 className="room-title">{room.name}</h1>
+            <button
+              type="button"
+              className="room-code-chip"
+              title="招待URLをコピー"
+              onClick={handleCopyInvite}
+            >
+              <span>ID: {room.id}</span>
+              <Copy size={11} />
+            </button>
+          </div>
+        </div>
+
+        <nav className="mode-switcher" aria-label="ルーム機能切替">
+          {MODES.map((m) => {
+            const Icon = m.icon;
+            const active = room.activeMode === m.id;
+            const hasLiveScreen = m.id === 'screen' && Boolean(room.screenSharerId);
+            return (
+              <button
+                key={m.id}
+                id={`mode-tab-${m.id}`}
+                type="button"
+                className={`mode-tab ${active ? 'active' : ''}`}
+                onClick={() => handleModeSelect(m.id)}
+              >
+                <Icon size={15} />
+                <span className="label">{m.label}</span>
+                {hasLiveScreen && <span className="live-dot" />}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="topbar-right">
+          <button
+            type="button"
+            className="btn-icon"
+            title={sidebarOpen ? 'サイドバーを閉じる' : 'サイドバーを開く'}
+            aria-label={sidebarOpen ? 'サイドバーを閉じる' : 'サイドバーを開く'}
+            onClick={() => setSidebarOpen((v) => !v)}
+          >
+            {sidebarOpen ? <PanelRightClose size={19} /> : <PanelRightOpen size={19} />}
+          </button>
+        </div>
+      </header>
+
+      {/* Main Stage */}
+      <main className="stage-area">
+        {room.activeMode === 'watch' && (
+          <WatchParty
+            socket={socket}
+            videoState={room.video}
+            isHost={isHost}
+            hostOnlyVideoControl={room.hostOnlyVideoControl}
+            selfId={selfId}
+            onToast={onToast}
+          />
+        )}
+
+        {room.activeMode === 'screen' && (
+          <ScreenShare
+            isScreenSharing={webrtc.isScreenSharing}
+            localScreenStream={webrtc.localScreenStream}
+            remoteScreenStream={webrtc.remoteScreenStream}
+            screenSharerId={room.screenSharerId}
+            users={room.users}
+            selfId={selfId}
+            onStartScreenShare={webrtc.startScreenShare}
+            onStopScreenShare={webrtc.stopScreenShare}
+          />
+        )}
+
+        {room.activeMode === 'board' && (
+          <Whiteboard
+            socket={socket}
+            strokes={room.whiteboard?.strokes || []}
+            onLocalStroke={onLocalStroke}
+            onToast={onToast}
+          />
+        )}
+
+        {room.activeMode === 'study' && (
+          <StudyHub socket={socket} study={room.study} onToast={onToast} />
+        )}
+
+        {room.activeMode === 'play' && (
+          <PlayHub
+            socket={socket}
+            play={room.play}
+            users={room.users}
+            selfId={selfId}
+          />
+        )}
+      </main>
+
+      {/* Floating Emoji Reactions */}
+      <div className="reaction-overlay" aria-hidden="true">
+        {reactions.map((rx) => (
+          <div key={rx.id} className="floating-reaction" style={{ left: `${rx.x}%` }}>
+            <span className="emoji">{rx.emoji}</span>
+            <span className="who">{rx.name}</span>
+          </div>
+        ))}
+      </div>
+
+      {/* Right Sidebar */}
+      <Sidebar
+        messages={room.messages}
+        users={room.users}
+        hostId={room.hostId}
+        selfId={selfId}
+        onSendMessage={(text) => socket.emit('chat:send', { text })}
+        onSendReaction={(emoji) => socket.emit('reaction:send', { emoji })}
+        onCopyInvite={handleCopyInvite}
+      />
+
+      {/* Bottom Voice Control Bar */}
+      <VoiceBar
+        voiceJoined={webrtc.voiceJoined}
+        muted={webrtc.muted}
+        deafened={webrtc.deafened}
+        isScreenSharing={webrtc.isScreenSharing}
+        memberCount={room.users.length}
+        onJoinVoice={webrtc.joinVoice}
+        onLeaveVoice={webrtc.leaveVoice}
+        onToggleMute={webrtc.toggleMute}
+        onToggleDeafen={webrtc.toggleDeafen}
+        onToggleScreenShare={handleToggleScreenShare}
+        onCopyInvite={handleCopyInvite}
+        onLeaveRoom={() => {
+          webrtc.leaveVoice();
+          if (webrtc.isScreenSharing) webrtc.stopScreenShare();
+          onLeaveRoom();
+        }}
+      />
+    </div>
+  );
+}
