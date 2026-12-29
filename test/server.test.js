@@ -208,3 +208,37 @@ test('chat echoes the client id, and past exams keep their name', async () => {
   a.emit('study:timer-action', { action: 'preset', mode: 'focus' });
   assert.equal((await snapshot(a)).study.timer.label, '');
 });
+
+test('voice passes through the server only to callers who asked for it', async () => {
+  const [a, b, c] = [await join('relay'), await join('relay'), await join('relay')];
+  const heard = { b: 0, c: 0 };
+  b.on('voice:frame', ({ from, data }) => {
+    if (from === a.id && data.length === 640) heard.b += 1;
+  });
+  c.on('voice:frame', () => (heard.c += 1));
+  a.emit('user:status', { voiceJoined: true });
+  await snapshot(a);
+  const frame = new Uint8Array(640);
+
+  // Listening without joining the call is refused
+  c.emit('voice:relay', { from: a.id, on: true });
+  await snapshot(c);
+
+  b.emit('user:status', { voiceJoined: true });
+  const wanted = next(a, 'voice:relay-wanted');
+  b.emit('voice:relay', { from: a.id, on: true });
+  assert.deepEqual(await wanted, { wanted: true });
+  a.emit('voice:frame', frame);
+  a.emit('voice:frame', new Uint8Array(5000));
+  await snapshot(a);
+  await snapshot(b);
+
+  const stopped = next(a, 'voice:relay-wanted');
+  b.emit('user:status', { voiceJoined: false });
+  assert.deepEqual(await stopped, { wanted: false });
+  a.emit('voice:frame', frame);
+  await snapshot(a);
+  await snapshot(b);
+  await snapshot(c);
+  assert.deepEqual(heard, { b: 1, c: 0 });
+});

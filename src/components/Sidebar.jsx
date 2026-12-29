@@ -23,7 +23,8 @@ const canSetVolume = (() => {
   return probe.volume === 0.5;
 })();
 
-function delayText(stats) {
+function delayText(stats, link) {
+  if (link === 'relay') return 'サーバー経由';
   if (!stats || stats.delayMs === null) return '接続中…';
   return `遅延 約${stats.delayMs}ms${stats.lossPct >= 3 ? `・途切れ${stats.lossPct}%` : ''}`;
 }
@@ -38,6 +39,7 @@ export default function Sidebar({
   onCopyInvite,
   inCall,
   peerStats,
+  links,
   volumes,
   onVolumeChange,
   chatFocusTick,
@@ -247,7 +249,7 @@ export default function Sidebar({
 
               {inCall && u.voiceJoined && u.id !== selfId && (
                 <div className="member-call">
-                  <span title="推定値。マイクとスピーカー自体の遅れは含みません">{delayText(peerStats[u.id])}</span>
+                  <span title="推定値。マイクとスピーカー自体の遅れは含みません">{delayText(peerStats[u.id], links[u.id])}</span>
                   {canSetVolume && (
                     <label>
                       <Volume2 size={14} />

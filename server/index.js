@@ -77,6 +77,20 @@ const io = new Server(server, {
   maxHttpBufferSize: 1e6,
 });
 
+// Who gets whose voice through the server: speaker id -> listener ids
+const voiceListeners = new Map();
+const MAX_VOICE_FRAME_BYTES = 1000;
+
+function setVoiceListener(speakerId, listenerId, wanted) {
+  const listeners = voiceListeners.get(speakerId) || new Set();
+  if (listeners.has(listenerId) === wanted) return;
+  if (wanted) listeners.add(listenerId);
+  else listeners.delete(listenerId);
+  if (listeners.size > 0) voiceListeners.set(speakerId, listeners);
+  else voiceListeners.delete(speakerId);
+  io.to(speakerId).emit('voice:relay-wanted', { wanted: listeners.size > 0 });
+}
+
 // Keep track of reaction timers so we can cancel if room closes or restarts
 const reactionTimers = new Map();
 
@@ -149,8 +163,17 @@ io.on('connection', (socket) => {
   };
   const notice = (message) => socket.emit('room:notice', { message });
 
+  // Stop passing this member's voice on, and stop passing others' voices to them
+  const dropVoiceRelays = () => {
+    voiceListeners.delete(socket.id);
+    for (const [speakerId, listeners] of voiceListeners) {
+      if (listeners.has(socket.id)) setVoiceListener(speakerId, socket.id, false);
+    }
+  };
+
   const leaveCurrentRoom = () => {
     if (!currentRoomId) return;
+    dropVoiceRelays();
     const room = getRoom(currentRoomId);
     const oldRoomId = currentRoomId;
     currentRoomId = null;
@@ -310,6 +333,7 @@ io.on('connection', (socket) => {
     if (typeof patch.deafened === 'boolean') user.deafened = patch.deafened;
     if (typeof patch.speaking === 'boolean') user.speaking = patch.speaking;
     if (typeof patch.voiceJoined === 'boolean') user.voiceJoined = patch.voiceJoined;
+    if (patch.voiceJoined === false) dropVoiceRelays();
     if (typeof patch.screenSharing === 'boolean') user.screenSharing = patch.screenSharing;
     if (typeof patch.goal === 'string') user.goal = patch.goal.trim().slice(0, 60);
     if (typeof patch.subject === 'string') user.subject = patch.subject.slice(0, 10);
@@ -327,6 +351,19 @@ io.on('connection', (socket) => {
       signal,
       channel,
     });
+  });
+
+  // --- Voice for members who cannot connect to each other directly ---
+  on('voice:relay', ({ from, on: wanted } = {}) => {
+    const users = getRoom(currentRoomId)?.users;
+    if (wanted && !(users?.get(socket.id)?.voiceJoined && users.get(from)?.voiceJoined)) return;
+    if (from !== socket.id) setVoiceListener(from, socket.id, Boolean(wanted));
+  });
+
+  on('voice:frame', (data) => {
+    const listeners = voiceListeners.get(socket.id);
+    if (!listeners || !Buffer.isBuffer(data) || data.length > MAX_VOICE_FRAME_BYTES) return;
+    io.to([...listeners]).emit('voice:frame', { from: socket.id, data });
   });
 
   on('screen:start', () => {

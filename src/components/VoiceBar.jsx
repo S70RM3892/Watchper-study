@@ -19,6 +19,7 @@ export default function VoiceBar({
   isScreenSharing,
   callCount,
   memberCount,
+  links,
   delayMs,
   onJoinVoice,
   onLeaveVoice,
@@ -35,7 +36,11 @@ export default function VoiceBar({
           <span className="dot" />
           <span className="voice-status-text">
             {voiceJoined ? `通話中 · ${callCount}人` : `ボイス未参加 · ${memberCount}人`}
-            {delayMs !== null && ` · 遅延 約${delayMs}ms`}
+            {links.includes('connecting')
+              ? ' · 接続中…'
+              : links.includes('relay')
+                ? ' · サーバー経由'
+                : delayMs !== null && ` · 遅延 約${delayMs}ms`}
           </span>
         </div>
       </div>

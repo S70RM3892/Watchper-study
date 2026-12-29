@@ -25,6 +25,7 @@ import { useStudyLog } from '../hooks/useStudyLog.js';
 import { useNow } from '../hooks/useNow.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { useShortcuts } from '../hooks/useShortcuts.js';
+import CallAlert from './CallAlert.jsx';
 import { useStored } from '../hooks/useStored.js';
 import { useWakeLock } from '../hooks/useWakeLock.js';
 import { bedtimeStatus } from '../utils/bedtime.js';
@@ -166,7 +167,8 @@ export default function RoomShell({
   });
 
   const isHost = room.hostId === selfId;
-  const inviteUrl = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(room.id)}`;
+  // The last part makes LINE open Safari or Chrome: calls often fail inside LINE's own browser
+  const inviteUrl = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(room.id)}&openExternalBrowser=1`;
 
   const handleCopyInvite = () => {
     copyToClipboard(inviteUrl)
@@ -276,6 +278,7 @@ export default function RoomShell({
 
       {/* Main Stage */}
       <main className="stage-area">
+        <CallAlert webrtc={webrtc} others={room.users.filter((u) => u.id !== selfId)} />
         {bedPhase === 'night' && !bedDismissed && (
           <div className="bed-banner" role="status">
             <span>就寝時刻（{settings.bedtime}）を過ぎました。今日はここまで。寝るのも受験勉強です</span>
@@ -364,6 +367,7 @@ export default function RoomShell({
         onCopyInvite={handleCopyInvite}
         inCall={webrtc.voiceJoined}
         peerStats={webrtc.peerStats}
+        links={webrtc.links}
         volumes={volumes}
         onVolumeChange={(name, volume) => changeVolumes((prev) => ({ ...prev, [name]: volume }))}
         chatFocusTick={chatFocusTick}
@@ -386,6 +390,7 @@ export default function RoomShell({
         isScreenSharing={webrtc.isScreenSharing}
         callCount={room.users.filter((u) => u.voiceJoined).length}
         memberCount={room.users.length}
+        links={Object.values(webrtc.links)}
         delayMs={delays.length > 0 ? Math.max(...delays) : null}
         onJoinVoice={webrtc.joinVoice}
         onLeaveVoice={webrtc.leaveVoice}

@@ -2349,6 +2349,40 @@ a {
   color: #2c3190;
 }
 
+/* Why there is no sound */
+.call-alert {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: var(--gap);
+  padding: 9px 10px 9px 18px;
+  border-radius: var(--radius-md);
+  background: #ffe9b8;
+  color: #4a3200;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+.call-alert > span {
+  flex: 1;
+}
+.call-alert .btn {
+  flex-shrink: 0;
+  background: #4a3200;
+  color: #fff;
+}
+.call-alert-close {
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: inherit;
+  font-size: 20px;
+  cursor: pointer;
+}
+
 /* ==================== VOICE BAR ==================== */
 .voicebar {
   grid-area: voicebar;

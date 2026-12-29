@@ -4,7 +4,7 @@ import { examCountdown, examDates, dueExamAlert, nextExamYear } from '../src/uti
 import { bedtimeStatus, bedtimeWarning } from '../src/utils/bedtime.js';
 import { createMistake, isDue, reviewMistake } from '../src/utils/mistakes.js';
 import { mergeLogs, mergeMistakes } from '../src/utils/backup.js';
-import { lowLatencyAudio } from '../src/utils/sdp.js';
+import { decodeMuLaw, encodeMuLaw, FRAME_SAMPLES } from '../src/utils/voiceRelay.js';
 
 test('exam dates follow the official rule and the countdown drops past exams', () => {
   // 2025: Jan 18, 2026: Jan 17, 2027: Jan 16
@@ -63,10 +63,12 @@ test('restoring a backup never lowers or duplicates records', () => {
   assert.deepEqual(merged.map((x) => [x.id, x.updatedAt]), [['a', 5], ['b', 1]]);
 });
 
-test('voice is asked for in 10 ms packets without touching other media', () => {
-  const sdp = 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=ptime:20\r\nm=video 9 X 96\r\na=mid:1\r\n';
-  assert.equal(
-    lowLatencyAudio({ type: 'offer', sdp }).sdp,
-    'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=ptime:10\r\na=maxptime:10\r\nm=video 9 X 96\r\na=mid:1\r\n'
-  );
+test('relayed voice survives mu-law with little error', () => {
+  const samples = Float32Array.from({ length: FRAME_SAMPLES }, (_, i) => Math.sin(i / 5) * (i / FRAME_SAMPLES));
+  const bytes = encodeMuLaw(samples);
+  assert.equal(bytes.length, FRAME_SAMPLES);
+  decodeMuLaw(bytes).forEach((v, i) => {
+    assert.ok(Math.abs(v - samples[i]) < 0.001 + Math.abs(samples[i]) * 0.04, `${i}: ${v} / ${samples[i]}`);
+  });
+  assert.equal(Math.abs(decodeMuLaw(encodeMuLaw([0]))[0]), 0);
 });
