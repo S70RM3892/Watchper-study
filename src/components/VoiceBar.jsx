@@ -17,7 +17,9 @@ export default function VoiceBar({
   muted,
   deafened,
   isScreenSharing,
+  callCount,
   memberCount,
+  delayMs,
   onJoinVoice,
   onLeaveVoice,
   onToggleMute,
@@ -32,7 +34,8 @@ export default function VoiceBar({
         <div className={`voice-status-pill ${voiceJoined ? 'connected' : ''}`}>
           <span className="dot" />
           <span className="voice-status-text">
-            {voiceJoined ? `通話中 · ${memberCount}人` : `ボイス未参加 · ${memberCount}人`}
+            {voiceJoined ? `通話中 · ${callCount}人` : `ボイス未参加 · ${memberCount}人`}
+            {delayMs !== null && ` · 遅延 約${delayMs}ms`}
           </span>
         </div>
       </div>

@@ -6,7 +6,10 @@ import {
   Undo2,
   Trash2,
   Download,
+  ImagePlus,
+  ImageOff,
 } from 'lucide-react';
+import { shrinkImage } from '../utils/image.js';
 
 const BOARD_COLORS = [
   '#f8fafc',
@@ -20,6 +23,10 @@ const BOARD_COLORS = [
 
 // The server keeps at most 600 points per stroke: longer ones are sent in connected pieces
 const MAX_STROKE_POINTS = 500;
+
+// How often points of an unfinished stroke are sent, so the others see it being drawn
+const DRAFT_INTERVAL_MS = 40;
+const DRAFT_MAX_AGE_MS = 10000;
 
 const newStrokeId = () => `st-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
@@ -68,12 +75,16 @@ function drawOnCanvas(canvas, stroke) {
   ctx.restore();
 }
 
-export default function Whiteboard({ socket, strokes, onLocalStroke, onToast }) {
+export default function Whiteboard({ socket, strokes, image, onLocalStroke, onToast }) {
   const canvasRef = useRef(null);
   const wrapRef = useRef(null);
   const drawingRef = useRef(false);
   const currentStrokeRef = useRef(null);
   const lastCursorEmitRef = useRef(0);
+  const draftsRef = useRef(new Map()); // userId -> stroke that member is drawing right now
+  const lastDraftRef = useRef({ time: 0, sent: 0 });
+  const imgRef = useRef(null);
+  const fileRef = useRef(null);
 
   const [tool, setTool] = useState('pen');
   const [color, setColor] = useState('#ff8c42');
@@ -90,14 +101,29 @@ export default function Whiteboard({ socket, strokes, onLocalStroke, onToast }) 
     }
     // Someone else's stroke must not wipe the one being drawn right now
     if (currentStrokeRef.current) drawOnCanvas(canvas, currentStrokeRef.current);
+    for (const [userId, draft] of draftsRef.current) {
+      const finished = strokes.some((s) => s.id === draft.id);
+      if (finished || Date.now() - draft.ts > DRAFT_MAX_AGE_MS) draftsRef.current.delete(userId);
+      else drawOnCanvas(canvas, draft);
+    }
   }, [strokes]);
+
+  const ratio = image?.ratio || null;
 
   useEffect(() => {
     const resize = () => {
       const wrap = wrapRef.current;
       const canvas = canvasRef.current;
       if (!wrap || !canvas) return;
-      const rect = wrap.getBoundingClientRect();
+      const rect = { width: wrap.clientWidth, height: wrap.clientHeight };
+      if (ratio) {
+        // With a photo the sheet has the photo's shape on every device, so that strokes stay on
+        // the same spot of it
+        rect.width = Math.min(rect.width, rect.height * ratio);
+        rect.height = rect.width / ratio;
+      }
+      canvas.parentElement.style.width = `${rect.width}px`;
+      canvas.parentElement.style.height = `${rect.height}px`;
       const scale = window.devicePixelRatio || 1;
       canvas.width = Math.max(1, Math.floor(rect.width * scale));
       canvas.height = Math.max(1, Math.floor(rect.height * scale));
@@ -106,7 +132,51 @@ export default function Whiteboard({ socket, strokes, onLocalStroke, onToast }) 
     resize();
     window.addEventListener('resize', resize);
     return () => window.removeEventListener('resize', resize);
-  }, [redrawAll]);
+  }, [ratio, redrawAll]);
+
+  useEffect(() => {
+    const onDraft = (piece) => {
+      const known = draftsRef.current.get(piece.userId);
+      const last = known?.id === piece.id ? known.points : [];
+      const draft = { ...piece, points: [...last, ...piece.points], ts: Date.now() };
+      draftsRef.current.set(piece.userId, draft);
+      if (canvasRef.current) {
+        drawOnCanvas(canvasRef.current, { ...piece, points: [...last.slice(-1), ...piece.points] });
+      }
+    };
+    const onPeerLeft = ({ socketId }) => {
+      if (draftsRef.current.delete(socketId)) redrawAll();
+    };
+    socket.on('board:draft', onDraft);
+    socket.on('webrtc:peer-left', onPeerLeft);
+    return () => {
+      socket.off('board:draft', onDraft);
+      socket.off('webrtc:peer-left', onPeerLeft);
+    };
+  }, [redrawAll, socket]);
+
+  const placeImage = useCallback(
+    async (file) => {
+      try {
+        socket.emit('board:image', { image: await shrinkImage(file) });
+      } catch {
+        onToast?.('この画像は読み込めませんでした');
+      }
+    },
+    [onToast, socket]
+  );
+
+  // Ctrl+V anywhere on this tab, except while writing text
+  useEffect(() => {
+    const onPaste = (e) => {
+      const file = [...(e.clipboardData?.files || [])].find((f) => f.type.startsWith('image/'));
+      if (!file) return;
+      e.preventDefault();
+      placeImage(file);
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [placeImage]);
 
   useEffect(() => {
     if (!socket) return;
@@ -155,6 +225,7 @@ export default function Whiteboard({ socket, strokes, onLocalStroke, onToast }) 
       size,
       points: [pt],
     };
+    lastDraftRef.current = { time: 0, sent: 0 };
     drawOnCanvas(canvasRef.current, currentStrokeRef.current);
   };
 
@@ -174,6 +245,13 @@ export default function Whiteboard({ socket, strokes, onLocalStroke, onToast }) 
       const rest = { ...currentStrokeRef.current, id: newStrokeId(), points: [pt] };
       commitStroke();
       currentStrokeRef.current = rest;
+      lastDraftRef.current = { time: 0, sent: 0 };
+    }
+    const draft = lastDraftRef.current;
+    if (now - draft.time >= DRAFT_INTERVAL_MS) {
+      const { points, ...stroke } = currentStrokeRef.current;
+      socket.emit('board:draft', { ...stroke, points: points.slice(draft.sent) });
+      lastDraftRef.current = { time: now, sent: points.length };
     }
   };
 
@@ -205,6 +283,7 @@ export default function Whiteboard({ socket, strokes, onLocalStroke, onToast }) 
     const ctx = out.getContext('2d');
     ctx.fillStyle = '#171a21';
     ctx.fillRect(0, 0, out.width, out.height);
+    if (imgRef.current) ctx.drawImage(imgRef.current, 0, 0, out.width, out.height);
     ctx.drawImage(canvas, 0, 0);
     const link = document.createElement('a');
     link.download = `watchper-board-${Date.now()}.png`;
@@ -273,6 +352,42 @@ export default function Whiteboard({ socket, strokes, onLocalStroke, onToast }) 
 
         <div className="tool-group">
           <button
+            id="btn-board-image"
+            type="button"
+            className="btn btn-secondary btn-sm"
+            title="問題の写真を貼る（Ctrl+Vでも貼れます）"
+            onClick={() => fileRef.current.click()}
+          >
+            <ImagePlus size={16} />
+            問題の写真
+          </button>
+          <input
+            ref={fileRef}
+            id="input-board-image"
+            type="file"
+            accept="image/*"
+            hidden
+            onChange={(e) => {
+              if (e.target.files[0]) placeImage(e.target.files[0]);
+              e.target.value = '';
+            }}
+          />
+          {image && (
+            <button
+              id="btn-board-image-off"
+              type="button"
+              className="tool-btn"
+              title="写真を外す"
+              aria-label="写真を外す"
+              onClick={() => socket.emit('board:image', { image: null })}
+            >
+              <ImageOff size={17} />
+            </button>
+          )}
+        </div>
+
+        <div className="tool-group">
+          <button
             type="button"
             className="tool-btn"
             title="元に戻す"
@@ -284,6 +399,7 @@ export default function Whiteboard({ socket, strokes, onLocalStroke, onToast }) 
             type="button"
             className="tool-btn"
             title="PNG保存"
+            aria-label="PNG保存"
             onClick={handleDownload}
           >
             <Download size={17} />
@@ -300,26 +416,29 @@ export default function Whiteboard({ socket, strokes, onLocalStroke, onToast }) 
       </div>
 
       <div ref={wrapRef} className="board-canvas-wrap">
-        <canvas
-          ref={canvasRef}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerLeave={handlePointerUp}
-          onPointerCancel={handlePointerUp}
-        />
-        {Object.values(cursors).map((c) => (
-          <div
-            key={c.userId}
-            className="remote-cursor"
-            style={{ left: `${c.x * 100}%`, top: `${c.y * 100}%` }}
-          >
-            <div className="cursor-dot" style={{ background: c.color }} />
-            <div className="cursor-name" style={{ background: c.color }}>
-              {c.name}
+        <div className="board-sheet">
+          {image && <img ref={imgRef} src={image.src} alt="貼られた問題の写真" draggable={false} />}
+          <canvas
+            ref={canvasRef}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerLeave={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+          />
+          {Object.values(cursors).map((c) => (
+            <div
+              key={c.userId}
+              className="remote-cursor"
+              style={{ left: `${c.x * 100}%`, top: `${c.y * 100}%` }}
+            >
+              <div className="cursor-dot" style={{ background: c.color }} />
+              <div className="cursor-name" style={{ background: c.color }}>
+                {c.name}
+              </div>
             </div>
-          </div>
-        ))}
+          ))}
+        </div>
       </div>
     </div>
   );

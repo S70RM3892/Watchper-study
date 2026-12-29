@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   PlayCircle,
   Monitor,
@@ -8,6 +8,7 @@ import {
   Copy,
   PanelRightClose,
   PanelRightOpen,
+  Settings,
 } from 'lucide-react';
 import WatchParty from './WatchParty.jsx';
 import ScreenShare from './ScreenShare.jsx';
@@ -15,12 +16,27 @@ import Whiteboard from './Whiteboard.jsx';
 import StudyHub from './StudyHub.jsx';
 import PlayHub from './PlayHub.jsx';
 import Sidebar from './Sidebar.jsx';
+import SettingsDialog from './SettingsDialog.jsx';
 import VoiceBar from './VoiceBar.jsx';
 import ThemeToggle from './ThemeToggle.jsx';
 import { useWebRTC } from '../hooks/useWebRTC.js';
 import { useCountdown } from '../hooks/useCountdown.js';
 import { useStudyLog } from '../hooks/useStudyLog.js';
-import { copyToClipboard, formatDuration, getInitials } from '../utils/helpers.js';
+import { useNow } from '../hooks/useNow.js';
+import { useSettings } from '../hooks/useSettings.js';
+import { useShortcuts } from '../hooks/useShortcuts.js';
+import { useStored } from '../hooks/useStored.js';
+import { useWakeLock } from '../hooks/useWakeLock.js';
+import { bedtimeStatus } from '../utils/bedtime.js';
+import { dayKey } from '../utils/dates.js';
+import { dueExamAlert } from '../utils/exam.js';
+import {
+  copyToClipboard,
+  formatDuration,
+  getInitials,
+  playChime,
+  timerCompleteMessage,
+} from '../utils/helpers.js';
 
 const MODES = [
   { id: 'watch', label: '動画', icon: PlayCircle },
@@ -30,11 +46,16 @@ const MODES = [
   { id: 'play', label: 'あそび', icon: Gamepad2 },
 ];
 
+const NO_GOAL = { day: '', text: '' };
+const NO_VOLUMES = {};
+
 export default function RoomShell({
   socket,
   room,
   selfId,
   reactions,
+  onSelectMode,
+  onSendMessage,
   onLocalStroke,
   onLocalNotes,
   onLeaveRoom,
@@ -66,6 +87,84 @@ export default function RoomShell({
     onToast,
   });
 
+  const [settings, changeSettings] = useSettings();
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [chatFocusTick, setChatFocusTick] = useState(0);
+  const now = useNow();
+
+  // --- Goal and study time shown to the other members ---
+  const [savedGoal, changeGoal] = useStored('watchper_goal', NO_GOAL);
+  const today = dayKey(now);
+  const goal = savedGoal.day === today ? savedGoal.text : '';
+  useEffect(() => {
+    const send = setTimeout(() => socket.emit('user:status', { goal }), 400);
+    return () => clearTimeout(send);
+  }, [goal, selfId, socket]);
+
+  const sharedSec = settings.shareStudy ? Math.floor(studyLog.todaySec / 60) * 60 : null;
+  const sharedSubject = settings.shareStudy ? studyLog.subject : '';
+  useEffect(() => {
+    socket.emit('user:status', { todaySec: sharedSec, subject: sharedSubject });
+  }, [selfId, sharedSec, sharedSubject, socket]);
+
+  // --- Timer: warnings before a past exam ends, notification, screen on ---
+  const lastLeftRef = useRef(timeLeft);
+  useEffect(() => {
+    const before = lastLeftRef.current;
+    lastLeftRef.current = timeLeft;
+    if (!settings.examAlerts || !timer.running || timer.mode !== 'custom') return;
+    const alertAt = dueExamAlert(timer.durationSec, before, timeLeft);
+    if (alertAt === null) return;
+    playChime();
+    onToast(`残り${alertAt / 60}分`);
+  }, [onToast, settings.examAlerts, timeLeft, timer]);
+
+  useEffect(() => {
+    if (!settings.notify) return undefined;
+    const onComplete = (result) => {
+      if (!document.hidden) return;
+      try {
+        new Notification('Watchper', { body: timerCompleteMessage(result), tag: 'watchper-timer' });
+      } catch {
+        // Android only allows notifications from a service worker
+      }
+    };
+    socket.on('study:timer-complete', onComplete);
+    return () => socket.off('study:timer-complete', onComplete);
+  }, [settings.notify, socket]);
+
+  useWakeLock(settings.keepAwake && timer.running);
+
+  // --- Bedtime ---
+  const bedPhase = settings.bedtimeOn ? bedtimeStatus(settings.bedtime, now).phase : 'day';
+  const [bedDismissed, setBedDismissed] = useState(false);
+  useEffect(() => {
+    setBedDismissed(false);
+    if (bedPhase === 'soon') onToast('就寝時刻の1時間前を切りました。新しい問題より、今日の間違い直しを');
+  }, [bedPhase, onToast]);
+
+  // --- Call ---
+  const [volumes, changeVolumes] = useStored('watchper_volumes', NO_VOLUMES); // by member name
+  const { setPeerVolume } = webrtc;
+  useEffect(() => {
+    room.users.forEach((u) => setPeerVolume(u.id, volumes[u.name] ?? 1));
+  }, [room.users, setPeerVolume, volumes]);
+  const delays = Object.values(webrtc.peerStats)
+    .map((s) => s.delayMs)
+    .filter((ms) => ms !== null);
+
+  useShortcuts({
+    onMute: webrtc.toggleMute,
+    onDeafen: webrtc.toggleDeafen,
+    onTalk: webrtc.holdToTalk,
+    onSidebar: () => setSidebarOpen((v) => !v),
+    onHelp: () => setSettingsOpen(true),
+    onChat: () => {
+      setSidebarOpen(true);
+      setChatFocusTick((n) => n + 1);
+    },
+  });
+
   const isHost = room.hostId === selfId;
   const inviteUrl = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(room.id)}`;
 
@@ -84,7 +183,8 @@ export default function RoomShell({
   };
 
   const handleModeSelect = (modeId) => {
-    socket.emit('room:set-mode', { mode: modeId, broadcast: true });
+    const locked = modeId === 'play' && room.study.focusLock && timer.running && !onBreak;
+    onSelectMode(modeId, { locked });
   };
 
   return (
@@ -153,6 +253,16 @@ export default function RoomShell({
           </div>
           <ThemeToggle />
           <button
+            id="btn-settings"
+            type="button"
+            className="btn-icon"
+            title="設定"
+            aria-label="設定"
+            onClick={() => setSettingsOpen(true)}
+          >
+            <Settings size={19} />
+          </button>
+          <button
             type="button"
             className="btn-icon"
             title={sidebarOpen ? 'サイドバーを閉じる' : 'サイドバーを開く'}
@@ -166,6 +276,14 @@ export default function RoomShell({
 
       {/* Main Stage */}
       <main className="stage-area">
+        {bedPhase === 'night' && !bedDismissed && (
+          <div className="bed-banner" role="status">
+            <span>就寝時刻（{settings.bedtime}）を過ぎました。今日はここまで。寝るのも受験勉強です</span>
+            <button type="button" className="btn btn-sm" onClick={() => setBedDismissed(true)}>
+              閉じる
+            </button>
+          </div>
+        )}
         {room.activeMode === 'watch' && (
           <WatchParty
             socket={socket}
@@ -193,7 +311,8 @@ export default function RoomShell({
         {room.activeMode === 'board' && (
           <Whiteboard
             socket={socket}
-            strokes={room.whiteboard?.strokes || []}
+            strokes={room.whiteboard.strokes}
+            image={room.whiteboard.image}
             onLocalStroke={onLocalStroke}
             onToast={onToast}
           />
@@ -205,6 +324,11 @@ export default function RoomShell({
             study={room.study}
             timeLeft={timeLeft}
             studyLog={studyLog}
+            settings={settings}
+            goal={goal}
+            onGoalChange={(text) => changeGoal(() => ({ day: today, text }))}
+            onChangeSettings={changeSettings}
+            onOpenSettings={() => setSettingsOpen(true)}
             onLocalNotes={onLocalNotes}
           />
         )}
@@ -235,10 +359,24 @@ export default function RoomShell({
         users={room.users}
         hostId={room.hostId}
         selfId={selfId}
-        onSendMessage={(text) => socket.emit('chat:send', { text })}
+        onSendMessage={onSendMessage}
         onSendReaction={(emoji) => socket.emit('reaction:send', { emoji })}
         onCopyInvite={handleCopyInvite}
+        inCall={webrtc.voiceJoined}
+        peerStats={webrtc.peerStats}
+        volumes={volumes}
+        onVolumeChange={(name, volume) => changeVolumes((prev) => ({ ...prev, [name]: volume }))}
+        chatFocusTick={chatFocusTick}
       />
+
+      {settingsOpen && (
+        <SettingsDialog
+          settings={settings}
+          onChange={changeSettings}
+          onClose={() => setSettingsOpen(false)}
+          onToast={onToast}
+        />
+      )}
 
       {/* Bottom Voice Control Bar */}
       <VoiceBar
@@ -246,7 +384,9 @@ export default function RoomShell({
         muted={webrtc.muted}
         deafened={webrtc.deafened}
         isScreenSharing={webrtc.isScreenSharing}
+        callCount={room.users.filter((u) => u.voiceJoined).length}
         memberCount={room.users.length}
+        delayMs={delays.length > 0 ? Math.max(...delays) : null}
         onJoinVoice={webrtc.joinVoice}
         onLeaveVoice={webrtc.leaveVoice}
         onToggleMute={webrtc.toggleMute}

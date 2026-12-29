@@ -3,16 +3,13 @@ import Lobby from './components/Lobby.jsx';
 import RoomShell from './components/RoomShell.jsx';
 import { getSession, getSocket, sessionKey, setSession } from './utils/socket.js';
 import { loadRoomBackup, saveRoomBackup } from './utils/storage.js';
-import { playChime } from './utils/helpers.js';
+import { isClockSynced, serverNow, syncClock } from './utils/clock.js';
+import { playChime, randomToken, timerCompleteMessage } from './utils/helpers.js';
 
-const stampVideo = (video) => ({ ...video, receivedAt: Date.now() });
-
-function completionMessage({ mode, nextMode }) {
-  if (mode === 'focus') {
-    return nextMode === 'long' ? '集中おわり。15分の長休憩を開始' : '集中おわり。5分休憩を開始';
-  }
-  if (mode === 'custom') return '時間終了。すぐ採点・復習に入ろう';
-  return '休憩おわり。次の集中を始めよう';
+// Note when this state was true on our own clock, allowing for the time it spent on the network
+function stampVideo(video) {
+  const age = isClockSynced() ? Math.min(5000, Math.max(0, serverNow() - video.updatedAt)) : 0;
+  return { ...video, receivedAt: Date.now() - age };
 }
 
 export default function App() {
@@ -57,6 +54,7 @@ export default function App() {
   useEffect(() => {
     const onConnect = () => {
       setConnected(true);
+      syncClock(socket);
       if (!getSession()) return;
       socket.emit('room:sync', {}, (res) => {
         if (res?.ok) {
@@ -68,6 +66,7 @@ export default function App() {
       });
     };
     const onDisconnect = () => setConnected(false);
+    if (socket.connected) onConnect();
     socket.on('connect', onConnect);
     socket.on('disconnect', onDisconnect);
     return () => {
@@ -93,9 +92,16 @@ export default function App() {
     };
 
     const onChatMessage = (msg) => {
-      setRoom((prev) =>
-        prev ? { ...prev, messages: [...prev.messages.slice(-149), msg] } : prev
-      );
+      setRoom((prev) => {
+        if (!prev) return prev;
+        // Our own message is already on screen: put the server's copy in its place
+        const sent = msg.clientId ? prev.messages.findIndex((m) => m.id === msg.clientId) : -1;
+        const messages =
+          sent >= 0
+            ? prev.messages.map((m, i) => (i === sent ? msg : m))
+            : [...prev.messages.slice(-149), msg];
+        return { ...prev, messages };
+      });
     };
 
     const onReactionBurst = (rx) => {
@@ -130,19 +136,22 @@ export default function App() {
         prev
           ? {
               ...prev,
-              whiteboard: { strokes: [...(prev.whiteboard?.strokes || []), stroke].slice(-500) },
+              whiteboard: {
+                ...prev.whiteboard,
+                strokes: [...prev.whiteboard.strokes, stroke].slice(-500),
+              },
             }
           : prev
       );
     };
 
-    const onBoardReplace = (strokes) => {
-      setRoom((prev) => (prev ? { ...prev, whiteboard: { strokes } } : prev));
-    };
-
-    const onBoardClear = () => {
-      setRoom((prev) => (prev ? { ...prev, whiteboard: { strokes: [] } } : prev));
-    };
+    const patchBoard = (patch) =>
+      setRoom((prev) =>
+        prev ? { ...prev, whiteboard: { ...prev.whiteboard, ...patch } } : prev
+      );
+    const onBoardReplace = (strokes) => patchBoard({ strokes });
+    const onBoardClear = () => patchBoard({ strokes: [] });
+    const onBoardImage = ({ image }) => patchBoard({ image });
 
     const onTimerUpdate = (timer) => {
       setRoom((prev) => (prev ? { ...prev, study: { ...prev.study, timer } } : prev));
@@ -150,7 +159,7 @@ export default function App() {
 
     const onTimerComplete = (result) => {
       playChime();
-      addToast(`⏰ ${completionMessage(result)}`);
+      addToast(`⏰ ${timerCompleteMessage(result)}`);
     };
 
     const onFocusLockChanged = ({ enabled }) => {
@@ -201,6 +210,7 @@ export default function App() {
     socket.on('board:stroke', onBoardStroke);
     socket.on('board:replace', onBoardReplace);
     socket.on('board:clear', onBoardClear);
+    socket.on('board:image', onBoardImage);
     socket.on('study:timer-update', onTimerUpdate);
     socket.on('study:notes-update', onNotesUpdate);
     socket.on('study:todos-update', onTodosUpdate);
@@ -226,6 +236,7 @@ export default function App() {
       socket.off('board:stroke', onBoardStroke);
       socket.off('board:replace', onBoardReplace);
       socket.off('board:clear', onBoardClear);
+      socket.off('board:image', onBoardImage);
       socket.off('study:timer-update', onTimerUpdate);
       socket.off('study:notes-update', onNotesUpdate);
       socket.off('study:todos-update', onTodosUpdate);
@@ -279,11 +290,38 @@ export default function App() {
       prev
         ? {
             ...prev,
-            whiteboard: { strokes: [...(prev.whiteboard?.strokes || []), stroke].slice(-500) },
+            whiteboard: {
+                ...prev.whiteboard,
+                strokes: [...prev.whiteboard.strokes, stroke].slice(-500),
+              },
           }
         : prev
     );
   }, []);
+
+  // Switch and send at once instead of waiting for the server's answer
+  const handleSelectMode = useCallback(
+    (mode, { locked } = {}) => {
+      if (!locked) setRoom((prev) => (prev ? { ...prev, activeMode: mode } : prev));
+      socket.emit('room:set-mode', { mode, broadcast: true });
+    },
+    [socket]
+  );
+
+  const handleSendMessage = useCallback(
+    (text) => {
+      const clientId = randomToken(16);
+      setRoom((prev) => {
+        const me = prev?.users.find((u) => u.id === selfId);
+        if (!me) return prev;
+        const { name, color } = me;
+        const msg = { id: clientId, userId: selfId, name, color, text, timestamp: Date.now(), pending: true };
+        return { ...prev, messages: [...prev.messages.slice(-149), msg] };
+      });
+      socket.emit('chat:send', { text, clientId });
+    },
+    [selfId, socket]
+  );
 
   return (
     <>
@@ -311,6 +349,8 @@ export default function App() {
           room={room}
           selfId={selfId}
           reactions={reactions}
+          onSelectMode={handleSelectMode}
+          onSendMessage={handleSendMessage}
           onLocalStroke={handleLocalStroke}
           onLocalNotes={handleLocalNotes}
           onLeaveRoom={handleLeaveRoom}

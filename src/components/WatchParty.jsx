@@ -12,6 +12,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { getVideoTime, parseVideoUrl } from '../utils/helpers.js';
+import { isClockSynced, serverNow } from '../utils/clock.js';
 
 const PRESET_VIDEOS = [
   {
@@ -28,8 +29,18 @@ const PRESET_VIDEOS = [
   },
 ];
 
-// Ignore differences this small: they come from buffering, not from somebody seeking
+// Do not jump for differences this small: a jump makes the player buffer again.
+// They are closed by playing slightly faster or slower instead.
 const SYNC_TOLERANCE_SEC = 2.2;
+
+// When to start and stop closing a gap (seconds), and by how much to change the speed.
+// YouTube only offers steps of 0.25 and reports its position less precisely.
+const CATCH_UP = {
+  youtube: { from: 0.5, until: 0.15, step: 0.25 },
+  direct: { from: 0.15, until: 0.04, step: 0.15 },
+};
+
+const sentAt = () => (isClockSynced() ? { at: serverNow() } : {});
 
 let ytApiPromise = null;
 function loadYouTubeAPI() {
@@ -86,7 +97,7 @@ export default function WatchParty({
     if (ignoreEventsRef.current || !canControlRef.current) return;
     const inSync = Math.abs(time - getVideoTime(state)) < SYNC_TOLERANCE_SEC;
     if (action === 'pause' ? !state.playing : inSync && (action === 'seek' || state.playing)) return;
-    socket.emit('video:control', { action, currentTime: time });
+    socket.emit('video:control', { action, currentTime: time, ...sentAt() });
   };
 
   const reportEnded = () => {
@@ -229,6 +240,44 @@ export default function WatchParty({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selfId, videoState]);
 
+  // Close small gaps to the shared position while playing
+  useEffect(() => {
+    const type = videoState?.current?.type;
+    if (!videoState?.playing || !CATCH_UP[type]) return undefined;
+    const { from, until, step } = CATCH_UP[type];
+    const baseRate = videoState.playbackRate || 1;
+    let correcting = false;
+
+    const setRate = (rate) => {
+      if (type === 'youtube') ytPlayerRef.current?.setPlaybackRate?.(rate);
+      else if (directVideoRef.current) directVideoRef.current.playbackRate = rate;
+    };
+    // null while the player is loading, buffering or showing an ad
+    const getPosition = () => {
+      if (type === 'youtube') {
+        const player = ytPlayerRef.current;
+        return player?.getPlayerState?.() === 1 ? player.getCurrentTime() : null;
+      }
+      const el = directVideoRef.current;
+      return el && !el.paused && !el.seeking && el.readyState >= 3 ? el.currentTime : null;
+    };
+
+    const interval = setInterval(() => {
+      const position = getPosition();
+      if (position === null) return;
+      const gap = getVideoTime(stateRef.current) - position;
+      const size = Math.abs(gap);
+      const next = size < SYNC_TOLERANCE_SEC && size > (correcting ? until : from);
+      if (next) setRate(baseRate + Math.sign(gap) * step);
+      else if (correcting) setRate(baseRate);
+      correcting = next;
+    }, 250);
+    return () => {
+      clearInterval(interval);
+      if (correcting) setRate(baseRate);
+    };
+  }, [videoState]);
+
   useEffect(
     () => () => {
       try {
@@ -287,7 +336,11 @@ export default function WatchParty({
     const t = getCurrentPlaybackTime();
     const playing = !videoState.playing;
     applySync({ ...videoState, playing, currentTime: t, receivedAt: Date.now() });
-    socket.emit('video:control', { action: playing ? 'play' : 'pause', currentTime: t });
+    socket.emit('video:control', {
+      action: playing ? 'play' : 'pause',
+      currentTime: t,
+      ...sentAt(),
+    });
   };
 
   return (

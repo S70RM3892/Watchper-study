@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { lowLatencyAudio } from '../utils/sdp.js';
 
 const ICE_SERVERS = {
   iceServers: [
@@ -6,6 +7,35 @@ const ICE_SERVERS = {
     { urls: 'stun:stun1.l.google.com:19302' },
   ],
 };
+
+const STATS_INTERVAL_MS = 2000;
+
+// What one connection's voice went through since the previous reading. Delay is an estimate of
+// the way from the other member to here: half the round trip, the playout buffer and one packet.
+function readVoiceStats(report, prev) {
+  let audio = null;
+  let pair = null;
+  report.forEach((r) => {
+    if (r.type === 'inbound-rtp' && r.kind === 'audio') audio = r;
+    if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') pair = r;
+  });
+  const now = {
+    delay: audio?.jitterBufferDelay || 0,
+    emitted: audio?.jitterBufferEmittedCount || 0,
+    received: audio?.packetsReceived || 0,
+    lost: audio?.packetsLost || 0,
+  };
+  const emitted = now.emitted - (prev?.emitted || 0);
+  const lost = Math.max(0, now.lost - (prev?.lost || 0));
+  const total = now.received - (prev?.received || 0) + lost;
+  const ready = emitted > 0 && Number.isFinite(pair?.currentRoundTripTime);
+  const bufferMs = (1000 * (now.delay - (prev?.delay || 0))) / emitted;
+  return {
+    now,
+    delayMs: ready ? Math.round(500 * pair.currentRoundTripTime + bufferMs + 10) : null,
+    lossPct: total > 0 ? Math.round((100 * lost) / total) : 0,
+  };
+}
 
 // Real WebRTC mesh hook for voice chat & screen sharing over Socket.IO signaling
 export function useWebRTC({ socket, selfId, users, screenSharerId, onToast }) {
@@ -32,6 +62,8 @@ export function useWebRTC({ socket, selfId, users, screenSharerId, onToast }) {
   const prevSelfIdRef = useRef(selfId);
   const pendingCandidatesRef = useRef(new Map()); // `${channel}:${peerId}` -> candidates
   const [retryTick, setRetryTick] = useState(0); // bumped to rebuild failed connections
+  const [peerStats, setPeerStats] = useState({}); // peerId -> { delayMs, lossPct }
+  const volumesRef = useRef(new Map()); // peerId -> 0..1
 
   voiceJoinedRef.current = voiceJoined;
   deafenedRef.current = deafened;
@@ -52,6 +84,7 @@ export function useWebRTC({ socket, selfId, users, screenSharerId, onToast }) {
       el.autoplay = true;
       el.playsInline = true;
       el.muted = deafenedRef.current;
+      el.volume = volumesRef.current.get(peerId) ?? 1;
       el.style.display = 'none';
       document.body.appendChild(el);
       remoteAudiosRef.current.set(peerId, el);
@@ -236,26 +269,50 @@ export function useWebRTC({ socket, selfId, users, screenSharerId, onToast }) {
     socket.emit('user:status', { voiceJoined: false, muted: true, speaking: false });
   }, [closeAudioPeer, socket]);
 
+  const setMicMuted = useCallback(
+    (nextMuted) => {
+      const stream = localAudioStreamRef.current;
+      if (!stream || !voiceJoinedRef.current) return;
+      stream.getAudioTracks().forEach((track) => {
+        track.enabled = !nextMuted;
+      });
+      setMuted(nextMuted);
+      if (nextMuted) {
+        setSpeaking(false);
+      }
+      socket.emit('user:status', { muted: nextMuted, speaking: false });
+    },
+    [socket]
+  );
+
   const toggleMute = useCallback(async () => {
     if (!voiceJoinedRef.current) {
       await joinVoice();
       return;
     }
-    const stream = localAudioStreamRef.current;
-    if (!stream) {
+    if (!localAudioStreamRef.current) {
       onToast?.('マイクが利用できません（聞き専モード）');
       return;
     }
-    const nextMuted = !muted;
-    stream.getAudioTracks().forEach((track) => {
-      track.enabled = !nextMuted;
-    });
-    setMuted(nextMuted);
-    if (nextMuted) {
-      setSpeaking(false);
-    }
-    socket.emit('user:status', { muted: nextMuted, speaking: false });
-  }, [joinVoice, muted, onToast, socket]);
+    setMicMuted(!muted);
+  }, [joinVoice, muted, onToast, setMicMuted]);
+
+  // Hold to talk: opens the microphone only if it was muted, and tells whether it did
+  const holdToTalk = useCallback(
+    (talk) => {
+      if (!voiceJoinedRef.current || !localAudioStreamRef.current) return false;
+      if (talk && !mutedRef.current) return false;
+      setMicMuted(!talk);
+      return talk;
+    },
+    [setMicMuted]
+  );
+
+  const setPeerVolume = useCallback((peerId, volume) => {
+    volumesRef.current.set(peerId, volume);
+    const el = remoteAudiosRef.current.get(peerId);
+    if (el) el.volume = volume;
+  }, []);
 
   const toggleDeafen = useCallback(() => {
     const next = !deafened;
@@ -385,7 +442,7 @@ export function useWebRTC({ socket, selfId, users, screenSharerId, onToast }) {
           ? (isScreen ? createScreenPeer : createAudioPeer)(from, false)
           : peers.get(from);
         if (!pc) return;
-        await pc.setRemoteDescription(signal.sdp);
+        await pc.setRemoteDescription(isScreen ? signal.sdp : lowLatencyAudio(signal.sdp));
         const waiting = pendingCandidatesRef.current.get(pendingKey) || [];
         pendingCandidatesRef.current.delete(pendingKey);
         for (const candidate of waiting) await pc.addIceCandidate(candidate);
@@ -449,6 +506,34 @@ export function useWebRTC({ socket, selfId, users, screenSharerId, onToast }) {
     }
   }, [screenSharerId]);
 
+  // Measure the call while in it
+  useEffect(() => {
+    if (!voiceJoined) {
+      setPeerStats({});
+      return undefined;
+    }
+    const previous = new WeakMap(); // connection -> last reading
+    let busy = false;
+    const interval = setInterval(async () => {
+      if (busy || document.hidden) return;
+      busy = true;
+      const entries = await Promise.all(
+        [...audioPeersRef.current].map(async ([peerId, pc]) => {
+          try {
+            const { now, ...stats } = readVoiceStats(await pc.getStats(), previous.get(pc));
+            previous.set(pc, now);
+            return [peerId, stats];
+          } catch {
+            return [peerId, { delayMs: null, lossPct: 0 }];
+          }
+        })
+      );
+      busy = false;
+      if (voiceJoinedRef.current) setPeerStats(Object.fromEntries(entries));
+    }, STATS_INTERVAL_MS);
+    return () => clearInterval(interval);
+  }, [voiceJoined]);
+
   // Cleanup on unmount
   useEffect(() => {
     unmountedRef.current = false;
@@ -472,9 +557,12 @@ export function useWebRTC({ socket, selfId, users, screenSharerId, onToast }) {
     isScreenSharing,
     localScreenStream,
     remoteScreenStream,
+    peerStats,
     joinVoice,
     leaveVoice,
     toggleMute,
+    holdToTalk,
+    setPeerVolume,
     toggleDeafen,
     startScreenShare,
     stopScreenShare,

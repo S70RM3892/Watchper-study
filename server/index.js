@@ -17,10 +17,12 @@ import {
   getRoomCount,
   isFocusLocked,
   normalizeRoomId,
+  sanitizeBoardImage,
   sanitizePoints,
   sanitizeTodos,
   sanitizeVideoItem,
   serializeRoom,
+  setBoardImage,
 } from './roomManager.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -221,6 +223,9 @@ io.on('connection', (socket) => {
       speaking: false,
       voiceJoined: false,
       screenSharing: false,
+      goal: '',
+      subject: '',
+      todaySec: null,
     });
     currentRoomId = cleanId;
     socket.join(cleanId);
@@ -263,6 +268,9 @@ io.on('connection', (socket) => {
     callback?.(room ? { ok: true, selfId: socket.id, room: serializeRoom(room) } : { ok: false });
   });
 
+  // Lets clients estimate this server's clock and allow for the network delay
+  on('time:now', (_payload, callback) => callback?.(Date.now()));
+
   on('room:leave', () => {
     leaveCurrentRoom();
   });
@@ -273,6 +281,8 @@ io.on('connection', (socket) => {
     if (!ROOM_MODES.includes(mode)) return;
     if (mode === 'play' && isFocusLocked(room)) {
       notice('集中ロック中。あそびは休憩まで開けません');
+      // The client may already have switched on its own screen
+      socket.emit('room:mode-changed', { mode: room.activeMode, by: '' });
       return;
     }
     room.activeMode = mode;
@@ -301,6 +311,11 @@ io.on('connection', (socket) => {
     if (typeof patch.speaking === 'boolean') user.speaking = patch.speaking;
     if (typeof patch.voiceJoined === 'boolean') user.voiceJoined = patch.voiceJoined;
     if (typeof patch.screenSharing === 'boolean') user.screenSharing = patch.screenSharing;
+    if (typeof patch.goal === 'string') user.goal = patch.goal.trim().slice(0, 60);
+    if (typeof patch.subject === 'string') user.subject = patch.subject.slice(0, 10);
+    // null: the member stopped sharing their study time
+    if (patch.todaySec === null) user.todaySec = null;
+    else if (patch.todaySec >= 0 && patch.todaySec <= 86400) user.todaySec = Math.round(patch.todaySec);
     broadcastUsers(room);
   });
 
@@ -342,7 +357,7 @@ io.on('connection', (socket) => {
   });
 
   // --- Chat & Floating Reactions ---
-  on('chat:send', ({ text } = {}) => {
+  on('chat:send', ({ text, clientId } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     const user = room.users.get(socket.id);
@@ -358,6 +373,8 @@ io.on('connection', (socket) => {
       text: cleanText,
       timestamp: Date.now(),
     };
+    // Lets the sender match it with the copy already on their screen
+    if (typeof clientId === 'string') msg.clientId = clientId.slice(0, 40);
     room.messages.push(msg);
     if (room.messages.length > 200) {
       room.messages = room.messages.slice(-150);
@@ -410,7 +427,7 @@ io.on('connection', (socket) => {
     io.to(room.id).emit('chat:message', sysMsg);
   });
 
-  on('video:control', ({ action, currentTime, playbackRate } = {}) => {
+  on('video:control', ({ action, currentTime, playbackRate, at } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room || !canControlVideo(room, socket.id)) return;
     const user = room.users.get(socket.id);
@@ -429,6 +446,11 @@ io.on('connection', (socket) => {
       room.video.playbackRate = playbackRate;
     }
     room.video.updatedAt = Date.now();
+    // The sender's player ran on while this message was travelling
+    if (room.video.playing && Number.isFinite(currentTime) && Number.isFinite(at)) {
+      const lagMs = Math.min(2000, Math.max(0, Date.now() - at));
+      room.video.currentTime += (lagMs / 1000) * room.video.playbackRate;
+    }
 
     io.to(room.id).emit('video:state', {
       ...room.video,
@@ -503,17 +525,39 @@ io.on('connection', (socket) => {
   });
 
   // --- Collaborative Whiteboard ---
+  const sanitizeStroke = (stroke) => ({
+    id: String(stroke.id || `s-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`).slice(0, 40),
+    userId: socket.id,
+    tool: ['pen', 'highlighter', 'eraser'].includes(stroke.tool) ? stroke.tool : 'pen',
+    color: /^#[0-9a-fA-F]{6}$/.test(stroke.color) ? stroke.color : '#ffffff',
+    size: Math.min(48, Math.max(1, Number(stroke.size) || 4)),
+    points: sanitizePoints(stroke.points),
+  });
+
+  // New points of a stroke that is still being drawn. Not stored: the finished stroke follows.
+  on('board:draft', (stroke) => {
+    const room = getRoom(currentRoomId);
+    if (!room) return;
+    const draft = sanitizeStroke(stroke);
+    if (draft.points.length > 0) socket.to(room.id).emit('board:draft', draft);
+  });
+
+  on('board:image', ({ image } = {}) => {
+    const room = getRoom(currentRoomId);
+    if (!room) return;
+    const clean = image ? sanitizeBoardImage(image) : null;
+    if (image && !clean) {
+      notice('この画像は貼れませんでした');
+      return;
+    }
+    setBoardImage(room, clean);
+    io.to(room.id).emit('board:image', { image: clean });
+  });
+
   on('board:stroke', (stroke = {}) => {
     const room = getRoom(currentRoomId);
     if (!room || !stroke) return;
-    const cleanStroke = {
-      id: String(stroke.id || `s-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`).slice(0, 40),
-      userId: socket.id,
-      tool: ['pen', 'highlighter', 'eraser'].includes(stroke.tool) ? stroke.tool : 'pen',
-      color: /^#[0-9a-fA-F]{6}$/.test(stroke.color) ? stroke.color : '#ffffff',
-      size: Math.min(48, Math.max(1, Number(stroke.size) || 4)),
-      points: sanitizePoints(stroke.points),
-    };
+    const cleanStroke = sanitizeStroke(stroke);
     if (cleanStroke.points.length === 0) return;
     room.whiteboard.strokes.push(cleanStroke);
     if (room.whiteboard.strokes.length > 600) {
@@ -561,7 +605,7 @@ io.on('connection', (socket) => {
   });
 
   // --- Study Hub (Pomodoro Timer, Shared Notes, ToDo) ---
-  on('study:timer-action', ({ action, mode, durationSec } = {}) => {
+  on('study:timer-action', ({ action, mode, durationSec, label } = {}) => {
     const room = getRoom(currentRoomId);
     if (!room) return;
     const t = room.study.timer;
@@ -592,6 +636,7 @@ io.on('connection', (socket) => {
           ? Math.round(Math.min(180 * 60, Math.max(60, Number(durationSec) || 25 * 60)))
           : presetMap[mode];
       t.mode = mode;
+      t.label = mode === 'custom' ? String(label || '').slice(0, 20) : '';
       t.durationSec = sec;
       t.remainingSec = sec;
       t.running = false;

@@ -55,10 +55,12 @@ export function createDefaultRoom(roomId, roomName = '') {
     screenSharerId: null,
     whiteboard: {
       strokes: [], // array of stroke objects (up to 600 kept)
+      image: null, // { src: data URL, ratio: width / height } shown under the strokes
     },
     study: {
       timer: {
         mode: 'focus', // 'focus' | 'short' | 'long' | 'custom'
+        label: '', // name of the past exam in custom mode
         durationSec: 25 * 60,
         remainingSec: 25 * 60,
         running: false,
@@ -129,6 +131,7 @@ function expireRoom(roomId) {
   if (!entry) return;
   clearTimeout(entry.timer);
   emptyRooms.delete(roomId);
+  roomsWithImage.delete(rooms.get(roomId));
   rooms.delete(roomId);
   entry.onExpire?.();
 }
@@ -178,6 +181,7 @@ export function completeTimer(timer) {
     timer.mode = 'focus';
     timer.durationSec = 25 * 60;
   }
+  if (finished !== 'custom') timer.label = '';
   timer.remainingSec = timer.durationSec;
   timer.running = finished === 'focus';
   timer.startedAt = timer.running ? Date.now() : null;
@@ -203,6 +207,31 @@ export function sanitizePoints(points) {
     .slice(0, 600)
     .filter((p) => Number.isFinite(p?.x) && Number.isFinite(p?.y))
     .map(({ x, y }) => ({ x, y }));
+}
+
+// Photos are by far the largest thing a room holds, so only the latest ones are kept in memory
+const MAX_IMAGES = 80;
+const roomsWithImage = new Set(); // oldest first
+
+export function sanitizeBoardImage(image) {
+  const src = image?.src;
+  const ratio = Number(image?.ratio);
+  if (typeof src !== 'string' || src.length > 700000) return null;
+  if (!/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(src)) return null;
+  if (!(ratio >= 0.1 && ratio <= 10)) return null;
+  return { src, ratio };
+}
+
+export function setBoardImage(room, image) {
+  room.whiteboard.image = image;
+  roomsWithImage.delete(room);
+  if (!image) return;
+  roomsWithImage.add(room);
+  if (roomsWithImage.size > MAX_IMAGES) {
+    const [oldest] = roomsWithImage;
+    oldest.whiteboard.image = null;
+    roomsWithImage.delete(oldest);
+  }
 }
 
 export function sanitizeTodos(todos) {
@@ -249,6 +278,7 @@ export function serializeRoom(room) {
     screenSharerId: room.screenSharerId,
     whiteboard: {
       strokes: room.whiteboard.strokes.slice(-500),
+      image: room.whiteboard.image,
     },
     study: {
       timer: {

@@ -9,10 +9,24 @@ import {
   HeadphoneOff,
   Monitor,
   Copy,
+  Target,
+  Volume2,
 } from 'lucide-react';
-import { formatTime, getInitials } from '../utils/helpers.js';
+import { formatStudyTime, formatTime, getInitials } from '../utils/helpers.js';
 
 const QUICK_EMOJIS = ['🔥', '😂', '👏', '❤️', '😮', '🎉', '👀', '👍'];
+
+// Phones that only allow the hardware buttons (iOS) ignore changes to an element's volume
+const canSetVolume = (() => {
+  const probe = new Audio();
+  probe.volume = 0.5;
+  return probe.volume === 0.5;
+})();
+
+function delayText(stats) {
+  if (!stats || stats.delayMs === null) return '接続中…';
+  return `遅延 約${stats.delayMs}ms${stats.lossPct >= 3 ? `・途切れ${stats.lossPct}%` : ''}`;
+}
 
 export default function Sidebar({
   messages,
@@ -22,10 +36,23 @@ export default function Sidebar({
   onSendMessage,
   onSendReaction,
   onCopyInvite,
+  inCall,
+  peerStats,
+  volumes,
+  onVolumeChange,
+  chatFocusTick,
 }) {
   const [tab, setTab] = useState('chat');
   const [text, setText] = useState('');
   const endRef = useRef(null);
+  const inputRef = useRef(null);
+
+  // The "/" shortcut
+  useEffect(() => {
+    if (!chatFocusTick) return;
+    setTab('chat');
+    setTimeout(() => inputRef.current?.focus());
+  }, [chatFocusTick]);
 
   useEffect(() => {
     if (tab === 'chat') {
@@ -73,7 +100,7 @@ export default function Sidebar({
                   {m.text}
                 </div>
               ) : (
-                <div key={m.id} className={`chat-msg ${m.userId === selfId ? 'mine' : ''}`}>
+                <div key={m.id} className={`chat-msg ${m.userId === selfId ? 'mine' : ''} ${m.pending ? 'pending' : ''}`}>
                   <div
                     className="avatar"
                     style={{
@@ -117,6 +144,7 @@ export default function Sidebar({
           <form className="chat-form" onSubmit={handleSubmit}>
             <input
               id="input-chat"
+              ref={inputRef}
               className="input"
               type="text"
               placeholder="メッセージを送信…"
@@ -149,54 +177,93 @@ export default function Sidebar({
 
           {users.map((u) => (
             <div key={u.id} className="member-row">
-              <div className="member-info">
-                <div
-                  className={`avatar ${u.speaking ? 'speaking' : ''}`}
-                  style={{
-                    width: 34,
-                    height: 34,
-                    fontSize: 12,
-                    background: u.color || 'var(--accent)',
-                  }}
-                >
-                  {getInitials(u.name)}
+              <div className="member-main">
+                <div className="member-info">
+                  <div
+                    className={`avatar ${u.speaking ? 'speaking' : ''}`}
+                    style={{
+                      width: 34,
+                      height: 34,
+                      fontSize: 12,
+                      background: u.color || 'var(--accent)',
+                    }}
+                  >
+                    {getInitials(u.name)}
+                  </div>
+                  <div style={{ minWidth: 0 }}>
+                    <div className="member-name">
+                      {u.name}
+                      {u.id === selfId && (
+                        <span style={{ fontSize: 11, color: 'var(--text-muted)', marginLeft: 5 }}>
+                          (あなた)
+                        </span>
+                      )}
+                    </div>
+                    <div className="member-sub">
+                      {u.id === hostId && (
+                        <span style={{ color: 'var(--warn-ink)', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                          <Crown size={11} /> ホスト
+                        </span>
+                      )}
+                      {u.voiceJoined ? (
+                        <span style={{ color: u.speaking ? 'var(--live-ink)' : 'var(--text-muted)' }}>
+                          {u.speaking ? '通話中' : 'ボイス参加'}
+                        </span>
+                      ) : (
+                        <span>テキストのみ</span>
+                      )}
+                    </div>
+                  </div>
                 </div>
-                <div style={{ minWidth: 0 }}>
-                  <div className="member-name">
-                    {u.name}
-                    {u.id === selfId && (
-                      <span style={{ fontSize: 11, color: 'var(--text-muted)', marginLeft: 5 }}>
-                        (あなた)
-                      </span>
-                    )}
-                  </div>
-                  <div className="member-sub">
-                    {u.id === hostId && (
-                      <span style={{ color: 'var(--warn-ink)', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                        <Crown size={11} /> ホスト
-                      </span>
-                    )}
-                    {u.voiceJoined ? (
-                      <span style={{ color: u.speaking ? 'var(--live-ink)' : 'var(--text-muted)' }}>
-                        {u.speaking ? '通話中' : 'ボイス参加'}
-                      </span>
+
+                <div className="member-badges">
+                  {u.screenSharing && <Monitor size={15} color="var(--accent)" title="画面共有中" />}
+                  {u.deafened && <HeadphoneOff size={15} color="var(--danger-ink)" title="スピーカーミュート" />}
+                  {u.voiceJoined &&
+                    (u.muted ? (
+                      <MicOff size={15} color="var(--danger-ink)" title="マイクオフ" />
                     ) : (
-                      <span>テキストのみ</span>
-                    )}
-                  </div>
+                      <Mic size={15} color="var(--live-ink)" title="マイクオン" />
+                    ))}
                 </div>
               </div>
 
-              <div className="member-badges">
-                {u.screenSharing && <Monitor size={15} color="var(--accent)" title="画面共有中" />}
-                {u.deafened && <HeadphoneOff size={15} color="var(--danger-ink)" title="スピーカーミュート" />}
-                {u.voiceJoined &&
-                  (u.muted ? (
-                    <MicOff size={15} color="var(--danger-ink)" title="マイクオフ" />
-                  ) : (
-                    <Mic size={15} color="var(--live-ink)" title="マイクオン" />
-                  ))}
-              </div>
+              {(u.goal || Number.isFinite(u.todaySec)) && (
+                <div className="member-study">
+                  {u.goal && (
+                    <span className="member-goal">
+                      <Target size={13} />
+                      {u.goal}
+                    </span>
+                  )}
+                  {Number.isFinite(u.todaySec) && (
+                    <span>
+                      今日 <strong>{formatStudyTime(u.todaySec)}</strong>
+                      {u.subject && `（${u.subject}）`}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {inCall && u.voiceJoined && u.id !== selfId && (
+                <div className="member-call">
+                  <span title="推定値。マイクとスピーカー自体の遅れは含みません">{delayText(peerStats[u.id])}</span>
+                  {canSetVolume && (
+                    <label>
+                      <Volume2 size={14} />
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        aria-label={`${u.name}の音量`}
+                        value={volumes[u.name] ?? 1}
+                        onChange={(e) => onVolumeChange(u.name, Number(e.target.value))}
+                      />
+                    </label>
+                  )}
+                </div>
+              )}
             </div>
           ))}
         </div>

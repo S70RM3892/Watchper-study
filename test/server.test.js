@@ -153,3 +153,58 @@ test('video items are validated', () => {
   assert.equal(sanitizeVideoItem({ type: 'youtube', videoId: '../x' }), null);
   assert.equal(sanitizeVideoItem({ type: 'direct', url: 'https://a.test/v.mp4' }).type, 'direct');
 });
+
+test('board: unfinished strokes are relayed, photos are checked and stored', async () => {
+  const a = await join('draw');
+  const b = await join('draw');
+  const draft = next(b, 'board:draft');
+  a.emit('board:draft', { id: 'd1', tool: 'pen', color: '#ffffff', size: 4, points: [{ x: 0, y: 0 }] });
+  assert.equal((await draft).userId, a.id);
+  assert.equal((await snapshot(a)).whiteboard.strokes.length, 0);
+
+  const refused = next(a, 'room:notice');
+  a.emit('board:image', { image: { src: 'https://example.com/x.jpg', ratio: 1 } });
+  await refused;
+  const image = { src: 'data:image/jpeg;base64,/9j/4AAQ', ratio: 1.5 };
+  const placed = next(b, 'board:image');
+  a.emit('board:image', { image });
+  assert.deepEqual((await placed).image, image);
+  a.emit('board:clear');
+  assert.deepEqual((await snapshot(b)).whiteboard, { strokes: [], image });
+  a.emit('board:image', { image: null });
+  assert.equal((await snapshot(a)).whiteboard.image, null);
+});
+
+test('video position allows for the time a control message travelled', async () => {
+  const a = await join('lag');
+  const b = await join('lag');
+  const started = next(b, 'video:state');
+  a.emit('video:set', { item: { type: 'youtube', videoId: 'jfKfPfyJRdk' } });
+  await started;
+  const now = await ask(a, 'time:now', {});
+  const state = next(b, 'video:state');
+  a.emit('video:control', { action: 'play', currentTime: 10, at: now - 500 });
+  const { currentTime } = await state;
+  assert.ok(currentTime >= 10.5 && currentTime < 10.7, String(currentTime));
+});
+
+test('goal and study time are shared only while the member wants it', async () => {
+  const a = await join('goal');
+  a.emit('user:status', { goal: ' 過去問2年分 ', subject: '数学', todaySec: 3600 });
+  let [me] = (await snapshot(a)).users;
+  assert.deepEqual([me.goal, me.subject, me.todaySec], ['過去問2年分', '数学', 3600]);
+  a.emit('user:status', { todaySec: null });
+  [me] = (await snapshot(a)).users;
+  assert.equal(me.todaySec, null);
+});
+
+test('chat echoes the client id, and past exams keep their name', async () => {
+  const a = await join('misc');
+  const echoed = next(a, 'chat:message');
+  a.emit('chat:send', { text: 'hi', clientId: 'abc' });
+  assert.equal((await echoed).clientId, 'abc');
+  a.emit('study:timer-action', { action: 'preset', mode: 'custom', durationSec: 9000, label: '京大 数学' });
+  assert.equal((await snapshot(a)).study.timer.label, '京大 数学');
+  a.emit('study:timer-action', { action: 'preset', mode: 'focus' });
+  assert.equal((await snapshot(a)).study.timer.label, '');
+});

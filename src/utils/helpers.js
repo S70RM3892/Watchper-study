@@ -36,6 +36,14 @@ export function formatTime(ts) {
   return d.toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
 }
 
+export function timerCompleteMessage({ mode, nextMode }) {
+  if (mode === 'focus') {
+    return nextMode === 'long' ? '集中おわり。15分の長休憩を開始' : '集中おわり。5分休憩を開始';
+  }
+  if (mode === 'custom') return '時間終了。すぐ採点・復習に入ろう';
+  return '休憩おわり。次の集中を始めよう';
+}
+
 export function formatDuration(totalSec) {
   const sec = Math.max(0, Math.round(totalSec));
   const m = Math.floor(sec / 60);

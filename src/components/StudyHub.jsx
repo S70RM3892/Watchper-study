@@ -11,8 +11,17 @@ import {
   Lock,
   Unlock,
   BookOpen,
+  NotebookPen,
 } from 'lucide-react';
 import { formatDuration, formatStudyTime } from '../utils/helpers.js';
+import { bedtimeWarning } from '../utils/bedtime.js';
+import { dayKey } from '../utils/dates.js';
+import { COMMON_EXAMS, KYOTO_EXAMS } from '../utils/exam.js';
+import { isDue } from '../utils/mistakes.js';
+import { MISTAKES_KEY } from '../utils/backup.js';
+import { useStored } from '../hooks/useStored.js';
+import MistakeNote from './MistakeNote.jsx';
+import StudyStrip from './StudyStrip.jsx';
 import WeekChart from './WeekChart.jsx';
 import { SUBJECTS } from '../hooks/useStudyLog.js';
 
@@ -23,13 +32,28 @@ const MODE_LABELS = {
   custom: '演習タイム',
 };
 
-// Full-length practice for past exams, in minutes
-const EXAM_PRESETS = [90, 120, 150, 180];
+const NO_MISTAKES = [];
 
-export default function StudyHub({ socket, study, timeLeft, studyLog, onLocalNotes }) {
+export default function StudyHub({
+  socket,
+  study,
+  timeLeft,
+  studyLog,
+  settings,
+  goal,
+  onGoalChange,
+  onChangeSettings,
+  onOpenSettings,
+  onLocalNotes,
+}) {
   const { timer, focusLock } = study;
   const notes = study?.notes || '';
   const todos = study?.todos || [];
+
+  const [mistakes, changeMistakes] = useStored(MISTAKES_KEY, NO_MISTAKES);
+  const [noteTab, setNoteTab] = useState('notes');
+  const today = dayKey();
+  const dueCount = mistakes.filter((m) => isDue(m, today)).length;
 
   const [customMin, setCustomMin] = useState('');
   const [todoInput, setTodoInput] = useState('');
@@ -82,8 +106,27 @@ export default function StudyHub({ socket, study, timeLeft, studyLog, onLocalNot
     setCustomMin('');
   };
 
-  const setCustomTimer = (min) =>
-    socket.emit('study:timer-action', { action: 'preset', mode: 'custom', durationSec: min * 60 });
+  const setCustomTimer = (min, label = '') =>
+    socket.emit('study:timer-action', {
+      action: 'preset',
+      mode: 'custom',
+      durationSec: min * 60,
+      label,
+    });
+
+  const setExam = (group, { name, min, subject }) => {
+    setCustomTimer(min, `${group} ${name}`);
+    if (subject) studyLog.setSubject(subject);
+  };
+
+  const handleToggleTimer = () => {
+    const studying = timer.mode === 'focus' || timer.mode === 'custom';
+    if (!timer.running && studying && settings.bedtimeOn) {
+      const warning = bedtimeWarning(settings.bedtime, timeLeft || timer.durationSec);
+      if (warning && !window.confirm(`${warning}\n\nそれでも始めますか？`)) return;
+    }
+    socket.emit('study:timer-action', { action: timer.running ? 'pause' : 'start' });
+  };
 
   const handleAddTodo = (e) => {
     e.preventDefault();
@@ -100,6 +143,13 @@ export default function StudyHub({ socket, study, timeLeft, studyLog, onLocalNot
 
   return (
     <div className="study-layout">
+      <StudyStrip
+        settings={settings}
+        goal={goal}
+        onGoalChange={onGoalChange}
+        onOpenSettings={onOpenSettings}
+      />
+
       <div className="study-left">
         <div className={`timer-card ${timer.mode === 'short' || timer.mode === 'long' ? 'break' : ''}`}>
           <div className="timer-presets">
@@ -130,7 +180,36 @@ export default function StudyHub({ socket, study, timeLeft, studyLog, onLocalNot
           </div>
 
           <div className="timer-exam">
-            <span className="timer-exam-label">過去問演習</span>
+            <span className="timer-exam-label">過去問（京大 工学部の本番時間）</span>
+            {KYOTO_EXAMS.map((exam) => (
+              <button
+                key={exam.name}
+                type="button"
+                className={`timer-preset-btn ${timer.label === `京大 ${exam.name}` ? 'active' : ''}`}
+                disabled={timer.running}
+                onClick={() => setExam('京大', exam)}
+              >
+                {exam.name}
+                <small>{exam.min}分</small>
+              </button>
+            ))}
+            <select
+              id="select-common-exam"
+              className="input"
+              aria-label="共通テストの科目"
+              disabled={timer.running}
+              value={timer.label?.startsWith('共テ ') ? timer.label.slice(3) : ''}
+              onChange={(e) => setExam('共テ', COMMON_EXAMS.find((x) => x.name === e.target.value))}
+            >
+              <option value="" disabled>
+                共通テスト
+              </option>
+              {COMMON_EXAMS.map((exam) => (
+                <option key={exam.name} value={exam.name}>
+                  {exam.name} {exam.min}分
+                </option>
+              ))}
+            </select>
             <form onSubmit={handleCustomTimer}>
               <input
                 id="input-custom-min"
@@ -138,7 +217,7 @@ export default function StudyHub({ socket, study, timeLeft, studyLog, onLocalNot
                 type="number"
                 min={1}
                 max={180}
-                placeholder="任意 (分)"
+                placeholder="分"
                 aria-label="任意の分数（1〜180）"
                 disabled={timer.running}
                 value={customMin}
@@ -148,19 +227,6 @@ export default function StudyHub({ socket, study, timeLeft, studyLog, onLocalNot
                 設定
               </button>
             </form>
-            {EXAM_PRESETS.map((min) => (
-              <button
-                key={min}
-                type="button"
-                className={`timer-preset-btn ${
-                  timer.mode === 'custom' && timer.durationSec === min * 60 ? 'active' : ''
-                }`}
-                disabled={timer.running}
-                onClick={() => setCustomTimer(min)}
-              >
-                {min}分
-              </button>
-            ))}
           </div>
 
           <div className="timer-ring-wrap">
@@ -189,7 +255,7 @@ export default function StudyHub({ socket, study, timeLeft, studyLog, onLocalNot
             <div className="timer-display">
               <span className="timer-digits">{formatDuration(timeLeft)}</span>
               <span className="timer-mode-label">
-                {MODE_LABELS[timer.mode] || '集中タイム'}
+                {timer.label || MODE_LABELS[timer.mode] || '集中タイム'}
               </span>
             </div>
           </div>
@@ -199,11 +265,7 @@ export default function StudyHub({ socket, study, timeLeft, studyLog, onLocalNot
               id="btn-timer-toggle"
               type="button"
               className="btn btn-primary"
-              onClick={() =>
-                socket.emit('study:timer-action', {
-                  action: timer.running ? 'pause' : 'start',
-                })
-              }
+              onClick={handleToggleTimer}
             >
               {timer.running ? <Pause size={16} /> : <Play size={16} />}
               {timer.running ? '一時停止' : 'スタート'}
@@ -317,35 +379,70 @@ export default function StudyHub({ socket, study, timeLeft, studyLog, onLocalNot
           <p className="log-note">
             選んだ科目に、集中・演習タイマーが動いた時間だけ加算。記録はこの端末のみ。
           </p>
+          <label className="share-study">
+            <input
+              id="check-share-study"
+              type="checkbox"
+              checked={settings.shareStudy}
+              onChange={(e) => onChangeSettings({ shareStudy: e.target.checked })}
+            />
+            今日の合計と科目をメンバー欄で見せ合う
+          </label>
         </div>
 
         <div className="notes-card">
-          <div className="panel-header">
-            <h3>
-              <FileText size={16} color="var(--accent)" />
+          <div className="note-tabs" role="tablist">
+            <button
+              id="note-tab-notes"
+              type="button"
+              role="tab"
+              aria-selected={noteTab === 'notes'}
+              className={noteTab === 'notes' ? 'active' : ''}
+              onClick={() => setNoteTab('notes')}
+            >
+              <FileText size={15} />
               共有メモ
-            </h3>
-            <span className="hint">
-              {localNotes.length} 文字
-            </span>
+            </button>
+            <button
+              id="note-tab-mistakes"
+              type="button"
+              role="tab"
+              aria-selected={noteTab === 'mistakes'}
+              className={noteTab === 'mistakes' ? 'active' : ''}
+              onClick={() => setNoteTab('mistakes')}
+            >
+              <NotebookPen size={15} />
+              間違いノート
+              {dueCount > 0 && <span className="due-badge">今日 {dueCount}</span>}
+            </button>
+            {noteTab === 'notes' && <span className="hint">{localNotes.length} 文字</span>}
           </div>
-          <textarea
-            id="textarea-shared-notes"
-            className="notes-textarea"
-            placeholder="勉強ノート・議事録・リンク集などを自由に書き込めます…"
-            value={localNotes}
-            maxLength={20000}
-            onChange={handleNotesChange}
-            onCompositionStart={() => {
-              composingRef.current = true;
-              localEditingRef.current = true;
-            }}
-            onCompositionEnd={() => {
-              composingRef.current = false;
-              if (unsentNotesRef.current === null) localEditingRef.current = false;
-              else scheduleNotesFlush();
-            }}
-          />
+          {noteTab === 'mistakes' ? (
+            <MistakeNote
+              items={mistakes}
+              today={today}
+              subject={studyLog.subject}
+              onChange={changeMistakes}
+            />
+          ) : (
+            <textarea
+              id="textarea-shared-notes"
+              className="notes-textarea"
+              placeholder="勉強ノート・議事録・リンク集などを自由に書き込めます…"
+              value={localNotes}
+              maxLength={20000}
+              onChange={handleNotesChange}
+              onCompositionStart={() => {
+                composingRef.current = true;
+                localEditingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                composingRef.current = false;
+                if (unsentNotesRef.current === null) localEditingRef.current = false;
+                else scheduleNotesFlush();
+              }}
+            />
+          )}
         </div>
       </div>
     </div>
