@@ -341,7 +341,13 @@ export default function WatchParty({
             onEnded={reportEnded}
           />
         ) : (
-          <div className="watch-empty">YouTubeのURLを上に貼り付けると、全員で同時に再生できます</div>
+          <div className="watch-empty">
+            <div className="icon-wrap">
+              <Play size={26} />
+            </div>
+            <h2>観たい動画を貼り付けよう</h2>
+            <p>YouTubeのURLを上に貼り付けると、全員で同時に再生できます</p>
+          </div>
         )}
       </div>
 
@@ -408,7 +414,7 @@ export default function WatchParty({
             </h3>
           </div>
           {queue.length === 0 ? (
-            <p style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+            <p className="hint">
               URL欄の「キュー」ボタンから次に流す動画を追加できます。
             </p>
           ) : (

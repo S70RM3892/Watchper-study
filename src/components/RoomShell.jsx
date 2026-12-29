@@ -16,10 +16,11 @@ import StudyHub from './StudyHub.jsx';
 import PlayHub from './PlayHub.jsx';
 import Sidebar from './Sidebar.jsx';
 import VoiceBar from './VoiceBar.jsx';
+import ThemeToggle from './ThemeToggle.jsx';
 import { useWebRTC } from '../hooks/useWebRTC.js';
 import { useCountdown } from '../hooks/useCountdown.js';
 import { useStudyLog } from '../hooks/useStudyLog.js';
-import { copyToClipboard, formatDuration } from '../utils/helpers.js';
+import { copyToClipboard, formatDuration, getInitials } from '../utils/helpers.js';
 
 const MODES = [
   { id: 'watch', label: '動画', icon: PlayCircle },
@@ -40,7 +41,7 @@ export default function RoomShell({
   onToast,
 }) {
   // On phones the sidebar covers the whole stage, so start with it closed
-  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth > 820);
+  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth > 1000);
 
   // Kept here, not in StudyHub, so they go on whichever tab is open
   const timer = room.study.timer;
@@ -87,13 +88,41 @@ export default function RoomShell({
   };
 
   return (
-    <div className={`room-shell ${sidebarOpen ? '' : 'sidebar-hidden'}`}>
-      {/* Top Navigation */}
+    <div
+      className={`room-shell ${sidebarOpen ? '' : 'sidebar-hidden'}`}
+      data-mode={room.activeMode}
+    >
+      {/* Side rail on wide screens, bottom tab bar on phones */}
+      <nav className="mode-rail" aria-label="ルーム機能切替">
+        <span className="brand-icon">
+          <PlayCircle size={20} strokeWidth={2.4} />
+        </span>
+        {MODES.map((m) => {
+          const Icon = m.icon;
+          const active = room.activeMode === m.id;
+          const hasLiveScreen = m.id === 'screen' && Boolean(room.screenSharerId);
+          return (
+            <button
+              key={m.id}
+              id={`mode-tab-${m.id}`}
+              type="button"
+              data-mode={m.id}
+              className={`mode-tab ${active ? 'active' : ''}`}
+              aria-current={active ? 'page' : undefined}
+              onClick={() => handleModeSelect(m.id)}
+            >
+              <span className="mode-tile">
+                <Icon size={20} />
+                {hasLiveScreen && <span className="live-dot" />}
+              </span>
+              <span className="label">{m.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
       <header className="topbar">
         <div className="topbar-left">
-          <span className="brand-icon" style={{ width: 30, height: 30, borderRadius: 8 }}>
-            <PlayCircle size={17} strokeWidth={2.4} />
-          </span>
           <div className="room-title-block">
             <h1 className="room-title">{room.name}</h1>
             <button
@@ -108,29 +137,6 @@ export default function RoomShell({
           </div>
         </div>
 
-        <nav className="mode-switcher" aria-label="ルーム機能切替">
-          {MODES.map((m) => {
-            const Icon = m.icon;
-            const active = room.activeMode === m.id;
-            const hasLiveScreen = m.id === 'screen' && Boolean(room.screenSharerId);
-            return (
-              <button
-                key={m.id}
-                id={`mode-tab-${m.id}`}
-                type="button"
-                className={`mode-tab ${active ? 'active' : ''}`}
-                aria-label={m.label}
-                aria-current={active ? 'page' : undefined}
-                onClick={() => handleModeSelect(m.id)}
-              >
-                <Icon size={15} />
-                <span className="label">{m.label}</span>
-                {hasLiveScreen && <span className="live-dot" />}
-              </button>
-            );
-          })}
-        </nav>
-
         <div className="topbar-right">
           {timer.running && (
             <span className={`timer-chip ${onBreak ? 'break' : ''}`} role="timer">
@@ -138,6 +144,14 @@ export default function RoomShell({
               {formatDuration(timeLeft)}
             </span>
           )}
+          <div className="avatar-stack hide-sm" aria-hidden="true">
+            {room.users.slice(0, 5).map((u) => (
+              <span key={u.id} className="avatar" style={{ background: u.color || 'var(--accent)' }}>
+                {getInitials(u.name)}
+              </span>
+            ))}
+          </div>
+          <ThemeToggle />
           <button
             type="button"
             className="btn-icon"

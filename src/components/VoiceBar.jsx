@@ -44,7 +44,6 @@ export default function VoiceBar({
             type="button"
             className="btn btn-live"
             onClick={onJoinVoice}
-            style={{ borderRadius: 999 }}
           >
             <PhoneCall size={16} />
             通話に参加

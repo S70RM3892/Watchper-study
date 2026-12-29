@@ -62,12 +62,13 @@ export function useStudyLog(timer) {
   }, [active, subject, timer]);
 
   const today = log[dayKey()] || {};
-  let weekSec = 0;
-  for (let i = 0; i < 7; i++) {
+  const week = [6, 5, 4, 3, 2, 1, 0].map((daysAgo) => {
     const date = new Date();
-    date.setDate(date.getDate() - i);
-    weekSec += sum(log[dayKey(date)]);
-  }
+    date.setHours(0, 0, 0, 0);
+    date.setDate(date.getDate() - daysAgo);
+    return { date, sec: sum(log[dayKey(date)]) };
+  });
+  const weekSec = week.reduce((total, day) => total + day.sec, 0);
 
-  return { subject, setSubject, today, todaySec: sum(today), weekSec };
+  return { subject, setSubject, today, todaySec: sum(today), week, weekSec };
 }

@@ -1,16 +1,50 @@
 import React, { useEffect, useState } from 'react';
 import {
   PlayCircle,
-  Mic,
+  Monitor,
   PenTool,
   Timer,
   Gamepad2,
-  MessageSquare,
   ArrowRight,
   Sparkles,
   Link2,
 } from 'lucide-react';
+import LobbyPreview from './LobbyPreview.jsx';
+import ThemeToggle from './ThemeToggle.jsx';
 import { AVATAR_COLORS, generateRoomCode } from '../utils/helpers.js';
+
+const FEATURES = [
+  {
+    mode: 'watch',
+    icon: PlayCircle,
+    title: '動画をいっしょに',
+    text: 'YouTubeや動画URLを、全員で同じ位置から再生',
+  },
+  {
+    mode: 'screen',
+    icon: Monitor,
+    title: '通話と画面共有',
+    text: '話しながら、タブや画面をその場で見せる',
+  },
+  {
+    mode: 'board',
+    icon: PenTool,
+    title: 'ホワイトボード',
+    text: '図や式を、みんなで同時に書き込む',
+  },
+  {
+    mode: 'study',
+    icon: Timer,
+    title: '勉強タイマーと記録',
+    text: '過去問演習の時間計測、科目別の記録、共有メモ',
+  },
+  {
+    mode: 'play',
+    icon: Gamepad2,
+    title: '休憩のミニゲーム',
+    text: '投票、ルーレット、○×ゲーム、早押し勝負',
+  },
+];
 
 export default function Lobby({ initialRoomId = '', onJoin }) {
   const [tab, setTab] = useState(initialRoomId ? 'join' : 'create');
@@ -97,9 +131,7 @@ export default function Lobby({ initialRoomId = '', onJoin }) {
           </span>
           <span>Watchper</span>
         </div>
-        <span style={{ fontSize: '12.5px', color: 'var(--text-muted)' }}>
-          ログイン不要 · URLを共有するだけ
-        </span>
+        <ThemeToggle />
       </header>
 
       <main className="lobby-main">
@@ -107,56 +139,11 @@ export default function Lobby({ initialRoomId = '', onJoin }) {
           <h1>
             通話しながら、
             <br />
-            なんでも一緒に。
+            <em>なんでも一緒に。</em>
           </h1>
           <p>
-            アカウント登録はゼロ。ニックネームを決めてURLを送るだけで、友達とボイス通話しながらYouTubeウォッチパーティー、画面共有、共同ホワイトボード、勉強タイマー、ミニゲームまで一つの部屋で楽しめます。
+            アカウント登録はなし。URLを送るだけで、動画も勉強もゲームも、ひとつの部屋で楽しめます。
           </p>
-
-          <div className="lobby-feature-grid">
-            <div className="lobby-feature-item">
-              <Mic size={19} />
-              <div>
-                <strong>ボイス通話・画面共有</strong>
-                <span>WebRTCで低遅延通話＆ライブ共有</span>
-              </div>
-            </div>
-            <div className="lobby-feature-item">
-              <PlayCircle size={19} />
-              <div>
-                <strong>動画ウォッチパーティー</strong>
-                <span>YouTube / 動画URLを全員で同期再生</span>
-              </div>
-            </div>
-            <div className="lobby-feature-item">
-              <PenTool size={19} />
-              <div>
-                <strong>共同ホワイトボード</strong>
-                <span>リアルタイムお絵かき＆カーソル共有</span>
-              </div>
-            </div>
-            <div className="lobby-feature-item">
-              <Timer size={19} />
-              <div>
-                <strong>勉強タイマー・メモ</strong>
-                <span>ポモドーロと共有ToDoで作業会</span>
-              </div>
-            </div>
-            <div className="lobby-feature-item">
-              <Gamepad2 size={19} />
-              <div>
-                <strong>投票・ルーレット・ゲーム</strong>
-                <span>○×ゲームや早押し反応勝負も</span>
-              </div>
-            </div>
-            <div className="lobby-feature-item">
-              <MessageSquare size={19} />
-              <div>
-                <strong>チャット・絵文字演出</strong>
-                <span>画面を流れるリアクション付き</span>
-              </div>
-            </div>
-          </div>
         </section>
 
         <section className="lobby-card" aria-label="ルームに参加または作成">
@@ -260,7 +247,7 @@ export default function Lobby({ initialRoomId = '', onJoin }) {
                   onChange={(e) => setRoomId(e.target.value)}
                 />
                 {roomPreview && (
-                  <p style={{ fontSize: 12, color: '#86efac', marginTop: 6 }}>
+                  <p className="form-found">
                     ● 「{roomPreview.name}」が見つかりました（現在 {roomPreview.userCount} 人参加中）
                   </p>
                 )}
@@ -268,7 +255,9 @@ export default function Lobby({ initialRoomId = '', onJoin }) {
             )}
 
             {error && (
-              <p style={{ fontSize: 12.5, color: '#fda4af', marginBottom: 10 }}>{error}</p>
+              <p className="form-error" role="alert">
+                {error}
+              </p>
             )}
 
             <button
@@ -294,6 +283,20 @@ export default function Lobby({ initialRoomId = '', onJoin }) {
               マイク・画面共有は入室後にいつでもON/OFFできます
             </p>
           </form>
+        </section>
+
+        <LobbyPreview />
+
+        <section className="lobby-features" aria-label="できること">
+          {FEATURES.map(({ mode, icon: Icon, title, text }) => (
+            <div key={title} className="lobby-feature" data-mode={mode}>
+              <span className="feature-tile">
+                <Icon size={22} />
+              </span>
+              <strong>{title}</strong>
+              <span>{text}</span>
+            </div>
+          ))}
         </section>
       </main>
     </div>

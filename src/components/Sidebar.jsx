@@ -73,21 +73,21 @@ export default function Sidebar({
                   {m.text}
                 </div>
               ) : (
-                <div key={m.id} className="chat-msg">
+                <div key={m.id} className={`chat-msg ${m.userId === selfId ? 'mine' : ''}`}>
                   <div
                     className="avatar"
                     style={{
                       width: 30,
                       height: 30,
                       fontSize: 11,
-                      background: m.color || '#ff8c42',
+                      background: m.color || 'var(--accent)',
                     }}
                   >
                     {getInitials(m.name)}
                   </div>
                   <div className="chat-msg-body">
                     <div className="chat-msg-head">
-                      <span className="chat-msg-name" style={{ color: m.color || '#ff8c42' }}>
+                      <span className="chat-msg-name user-name" style={{ '--user': m.color }}>
                         {m.name}
                       </span>
                       <span className="chat-msg-time">{formatTime(m.timestamp)}</span>
@@ -156,7 +156,7 @@ export default function Sidebar({
                     width: 34,
                     height: 34,
                     fontSize: 12,
-                    background: u.color || '#ff8c42',
+                    background: u.color || 'var(--accent)',
                   }}
                 >
                   {getInitials(u.name)}
@@ -172,12 +172,12 @@ export default function Sidebar({
                   </div>
                   <div className="member-sub">
                     {u.id === hostId && (
-                      <span style={{ color: '#fbbf24', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                      <span style={{ color: 'var(--warn-ink)', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                         <Crown size={11} /> ホスト
                       </span>
                     )}
                     {u.voiceJoined ? (
-                      <span style={{ color: u.speaking ? '#86efac' : 'var(--text-muted)' }}>
+                      <span style={{ color: u.speaking ? 'var(--live-ink)' : 'var(--text-muted)' }}>
                         {u.speaking ? '通話中' : 'ボイス参加'}
                       </span>
                     ) : (
@@ -188,13 +188,13 @@ export default function Sidebar({
               </div>
 
               <div className="member-badges">
-                {u.screenSharing && <Monitor size={15} color="#ff8c42" title="画面共有中" />}
-                {u.deafened && <HeadphoneOff size={15} color="#fda4af" title="スピーカーミュート" />}
+                {u.screenSharing && <Monitor size={15} color="var(--accent)" title="画面共有中" />}
+                {u.deafened && <HeadphoneOff size={15} color="var(--danger-ink)" title="スピーカーミュート" />}
                 {u.voiceJoined &&
                   (u.muted ? (
-                    <MicOff size={15} color="#fda4af" title="マイクオフ" />
+                    <MicOff size={15} color="var(--danger-ink)" title="マイクオフ" />
                   ) : (
-                    <Mic size={15} color="#86efac" title="マイクオン" />
+                    <Mic size={15} color="var(--live-ink)" title="マイクオン" />
                   ))}
               </div>
             </div>

@@ -13,6 +13,7 @@ import {
   BookOpen,
 } from 'lucide-react';
 import { formatDuration, formatStudyTime } from '../utils/helpers.js';
+import WeekChart from './WeekChart.jsx';
 import { SUBJECTS } from '../hooks/useStudyLog.js';
 
 const MODE_LABELS = {
@@ -100,7 +101,7 @@ export default function StudyHub({ socket, study, timeLeft, studyLog, onLocalNot
   return (
     <div className="study-layout">
       <div className="study-left">
-        <div className="timer-card">
+        <div className={`timer-card ${timer.mode === 'short' || timer.mode === 'long' ? 'break' : ''}`}>
           <div className="timer-presets">
             <button
               type="button"
@@ -130,6 +131,23 @@ export default function StudyHub({ socket, study, timeLeft, studyLog, onLocalNot
 
           <div className="timer-exam">
             <span className="timer-exam-label">過去問演習</span>
+            <form onSubmit={handleCustomTimer}>
+              <input
+                id="input-custom-min"
+                className="input"
+                type="number"
+                min={1}
+                max={180}
+                placeholder="任意 (分)"
+                aria-label="任意の分数（1〜180）"
+                disabled={timer.running}
+                value={customMin}
+                onChange={(e) => setCustomMin(e.target.value)}
+              />
+              <button type="submit" className="btn btn-secondary btn-sm" disabled={timer.running || !customMin}>
+                設定
+              </button>
+            </form>
             {EXAM_PRESETS.map((min) => (
               <button
                 key={min}
@@ -143,23 +161,6 @@ export default function StudyHub({ socket, study, timeLeft, studyLog, onLocalNot
                 {min}分
               </button>
             ))}
-            <form onSubmit={handleCustomTimer}>
-              <input
-                id="input-custom-min"
-                className="input"
-                type="number"
-                min={1}
-                max={180}
-                placeholder="任意"
-                aria-label="任意の分数（1〜180）"
-                disabled={timer.running}
-                value={customMin}
-                onChange={(e) => setCustomMin(e.target.value)}
-              />
-              <button type="submit" className="btn btn-secondary btn-sm" disabled={timer.running || !customMin}>
-                設定
-              </button>
-            </form>
           </div>
 
           <div className="timer-ring-wrap">
@@ -169,7 +170,7 @@ export default function StudyHub({ socket, study, timeLeft, studyLog, onLocalNot
                 cy="98"
                 r={radius}
                 fill="none"
-                stroke="rgba(255,255,255,0.08)"
+                className="timer-ring-track"
                 strokeWidth="9"
               />
               <circle
@@ -177,7 +178,7 @@ export default function StudyHub({ socket, study, timeLeft, studyLog, onLocalNot
                 cy="98"
                 r={radius}
                 fill="none"
-                stroke={timer.mode === 'short' || timer.mode === 'long' ? '#34d399' : '#ff8c42'}
+                className="timer-ring-value"
                 strokeWidth="9"
                 strokeLinecap="round"
                 strokeDasharray={circumference}
@@ -218,7 +219,7 @@ export default function StudyHub({ socket, study, timeLeft, studyLog, onLocalNot
           </div>
 
           <div className="timer-sessions">
-            完了セッション: <strong style={{ color: 'var(--text-primary)' }}>{timer.completedSessions || 0}</strong> 回
+            完了セッション: <strong>{timer.completedSessions || 0}</strong> 回
           </div>
 
           <button
@@ -232,36 +233,6 @@ export default function StudyHub({ socket, study, timeLeft, studyLog, onLocalNot
             集中ロック {focusLock ? 'ON' : 'OFF'}
             <span>集中中はあそび・リアクション禁止</span>
           </button>
-        </div>
-
-        <div className="log-card">
-          <div className="panel-header">
-            <h3>
-              <BookOpen size={16} color="var(--accent)" />
-              自分の勉強記録
-            </h3>
-            <span className="log-week">7日間 {formatStudyTime(studyLog.weekSec)}</span>
-          </div>
-          <div className="log-total">
-            今日 <strong>{formatStudyTime(studyLog.todaySec)}</strong>
-          </div>
-          <div className="log-subjects" role="group" aria-label="いま勉強する科目">
-            {SUBJECTS.map((name) => (
-              <button
-                key={name}
-                type="button"
-                className={`log-subject ${studyLog.subject === name ? 'active' : ''}`}
-                aria-pressed={studyLog.subject === name}
-                onClick={() => studyLog.setSubject(name)}
-              >
-                {name}
-                {studyLog.today[name] >= 60 && <span>{formatStudyTime(studyLog.today[name])}</span>}
-              </button>
-            ))}
-          </div>
-          <p className="log-note">
-            選んだ科目に、集中・演習タイマーが動いた時間だけ加算。記録はこの端末のみ。
-          </p>
         </div>
 
         <div className="todo-card">
@@ -314,13 +285,47 @@ export default function StudyHub({ socket, study, timeLeft, studyLog, onLocalNot
       </div>
 
       <div className="study-right">
+        <div className="log-card">
+          <div className="panel-header">
+            <h3>
+              <BookOpen size={16} color="var(--accent)" />
+              自分の勉強記録
+            </h3>
+            <span className="log-week">7日間 {formatStudyTime(studyLog.weekSec)}</span>
+          </div>
+          <div className="log-overview">
+            <div className="log-total">
+              今日
+              <strong>{formatStudyTime(studyLog.todaySec)}</strong>
+            </div>
+            <WeekChart days={studyLog.week} />
+          </div>
+          <div className="log-subjects" role="group" aria-label="いま勉強する科目">
+            {SUBJECTS.map((name) => (
+              <button
+                key={name}
+                type="button"
+                className={`log-subject ${studyLog.subject === name ? 'active' : ''}`}
+                aria-pressed={studyLog.subject === name}
+                onClick={() => studyLog.setSubject(name)}
+              >
+                {name}
+                {studyLog.today[name] >= 60 && <span>{formatStudyTime(studyLog.today[name])}</span>}
+              </button>
+            ))}
+          </div>
+          <p className="log-note">
+            選んだ科目に、集中・演習タイマーが動いた時間だけ加算。記録はこの端末のみ。
+          </p>
+        </div>
+
         <div className="notes-card">
           <div className="panel-header">
             <h3>
               <FileText size={16} color="var(--accent)" />
-              共有メモ（リアルタイム同期）
+              共有メモ
             </h3>
-            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+            <span className="hint">
               {localNotes.length} 文字
             </span>
           </div>

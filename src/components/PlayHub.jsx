@@ -21,7 +21,7 @@ const WHEEL_COLORS = [
 ];
 
 function buildConicGradient(count) {
-  if (count <= 0) return '#242933';
+  if (count <= 0) return 'var(--bg-elevated)';
   const step = 360 / count;
   const stops = [];
   for (let i = 0; i < count; i++) {
@@ -240,7 +240,7 @@ export default function PlayHub({ socket, play, users, selfId }) {
                     </text>
                   );
                 })}
-                <circle cx="120" cy="120" r="18" fill="#14171c" stroke="rgba(255,255,255,0.2)" strokeWidth="2" />
+                <circle cx="120" cy="120" r="18" fill="var(--bg-surface)" />
               </svg>
             </div>
           </div>
@@ -397,9 +397,9 @@ export default function PlayHub({ socket, play, users, selfId }) {
               <div key={r.socketId} className="reaction-row">
                 <span>
                   {i + 1}.{' '}
-                  <strong style={{ color: r.color || '#ff8c42' }}>{r.name}</strong>
+                  <strong className="user-name" style={{ '--user': r.color }}>{r.name}</strong>
                 </span>
-                <span className="ms" style={{ color: r.ms === -1 ? '#fda4af' : '#86efac' }}>
+                <span className="ms" style={{ color: r.ms === -1 ? 'var(--danger-ink)' : 'var(--live-ink)' }}>
                   {r.ms === -1 ? 'フライング' : `${r.ms} ms`}
                 </span>
               </div>
